@@ -1,11 +1,15 @@
-from datetime import date
+from datetime import date, datetime, timedelta
 from unittest.mock import patch
 
 from django.core.cache import cache
-from django.test import SimpleTestCase
+from django.test import SimpleTestCase, TestCase
+from django.utils import timezone
 from rest_framework.test import APIRequestFactory, force_authenticate
 
+from amplitude.models import BigDataVisit, DailyDeviceActivity, DeviceVisitTime
 from amplitude.serializers import MobileRegistrationsStatsQuerySerializer
+from amplitude.services.bigdata_visit_service import BigDataVisitSyncService
+from amplitude.services.location_presence_service import LocationPresenceAnalyticsService
 from amplitude.services.employee_access_service import EmployeeAccessService
 from amplitude.services.mobile_registrations_stats_service import (
     MobileRegistrationsStatsService,
@@ -335,3 +339,77 @@ class PositionDirectoryServiceTests(SimpleTestCase):
 
         service = PositionDirectoryService(avatracker_client=_RaisingClient())
         self.assertEqual(service.list_choices(), [])
+
+
+def _local(day: date, hour: int, minute: int = 0, second: int = 0):
+    return timezone.make_aware(datetime(day.year, day.month, day.day, hour, minute, second))
+
+
+class LocationPresenceCalculationTests(TestCase):
+    """The service loads app events only for phones that have BigData visits;
+    results must stay identical to matching every event."""
+
+    day = date(2026, 9, 1)
+
+    def _activity(self, device_id, phone, *event_times):
+        row = DailyDeviceActivity.objects.create(date=self.day, device_id=device_id, phone_number=phone, platform='ios')
+        for event_time in event_times:
+            DeviceVisitTime.objects.create(daily_activity=row, event_time=event_time)
+
+    def _visit(self, visit_id, phone, visit_time):
+        BigDataVisit.objects.create(
+            bigdata_visit_id=visit_id, guest_phone_raw=phone, guest_phone_normalized=phone, time_create=visit_time,
+        )
+
+    def _service(self):
+        # no network: sync is never requested, visits are read from the database
+        return LocationPresenceAnalyticsService(bigdata_visit_service=BigDataVisitSyncService(avatariya_client=object()))
+
+    def test_counts_users_in_and_out_of_location(self):
+        day = self.day
+        self._activity('a', '77011111111', _local(day, 12))
+        self._activity('b', '+7 (702) 222-22-22', _local(day, 12))  # visits never exist for this phone
+        self._activity('c', '87033333333', _local(day, 10), _local(day, 23))  # raw 8-prefix form
+        self._activity('d', '77044444444', _local(day, 0, 10))
+        self._activity('e', '', _local(day, 9))  # device without a phone
+
+        self._visit('v1', '77011111111', _local(day, 13))
+        self._visit('v2', '77033333333', _local(day, 9))
+        self._visit('v3', '77044444444', _local(day - timedelta(days=1), 23, 30))  # outside the requested range
+
+        result = self._service().calculate(day, day, window_hours=24)
+
+        self.assertEqual(result['users_with_phone'], 4)
+        self.assertEqual(result['users_without_phone'], 1)
+        self.assertEqual(result['unique_users_total'], 5)
+        self.assertEqual(result['in_location_users'], 2)  # a and c
+        self.assertEqual(result['not_in_location_users'], 2)  # b (no visits) and d (visit out of range)
+        self.assertEqual(result['visit_records_total'], 2)
+        self.assertEqual(result['matched_visit_records'], 3)  # a: 1, c: 2
+
+    def test_narrow_window_unmatches_distant_events(self):
+        day = self.day
+        self._activity('a', '77011111111', _local(day, 12), _local(day, 23))
+        self._visit('v1', '77011111111', _local(day, 12, 30))
+
+        result = self._service().calculate(day, day, window_hours=1)
+
+        self.assertEqual(result['matched_visit_records'], 1)
+        self.assertEqual(result['in_location_users'], 0)  # 1 matched is not more than 1 unmatched
+        self.assertEqual(result['not_in_location_users'], 1)
+
+    def test_visit_lookup_uses_local_day_boundaries_and_requested_phones(self):
+        day = self.day
+        self._visit('before', '77011111111', _local(day - timedelta(days=1), 23, 59, 59))
+        self._visit('start', '77011111111', _local(day, 0, 0, 0))
+        self._visit('end', '77011111111', _local(day, 23, 59, 59))
+        self._visit('after', '77011111111', _local(day + timedelta(days=1), 0, 0, 0))
+        self._visit('other-phone', '77022222222', _local(day, 12))
+
+        mapping, total = BigDataVisitSyncService(avatariya_client=object()).build_phone_to_visit_times(
+            day, day, ['+7 701 111 11 11', '8 701 111 11 11'],
+        )
+
+        self.assertEqual(total, 2)
+        self.assertEqual(list(mapping), ['77011111111'])
+        self.assertEqual(mapping['77011111111'], [_local(day, 0, 0, 0), _local(day, 23, 59, 59)])

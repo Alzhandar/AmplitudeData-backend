@@ -1,6 +1,8 @@
 from collections import defaultdict
 from datetime import date
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, Iterable, List, Optional, Set
+
+from django.db.models import Exists, OuterRef
 
 from amplitude.models import DailyDeviceActivity, DeviceVisitTime
 from amplitude.services.bigdata_visit_service import BigDataVisitSyncService
@@ -23,9 +25,9 @@ class LocationPresenceAnalyticsService:
         ).only('id', 'user_id', 'device_id', 'phone_number')
 
         users_without_phone = self._count_users_without_phone(daily_rows)
-        phone_to_app_times = self._build_phone_to_app_times(start_date, end_date)
+        phone_to_raw = self._collect_phones_with_events(start_date, end_date)
 
-        phones = sorted(phone_to_app_times.keys())
+        phones = sorted(phone_to_raw.keys())
         if not phones:
             return {
                 'start_date': start_date.isoformat(),
@@ -52,8 +54,12 @@ class LocationPresenceAnalyticsService:
             phones=phones,
         )
 
+        # A phone without any BigData visit can never match, so it is always
+        # "not in location" — its (potentially millions of) app events need not be loaded.
+        phone_to_app_times = self._build_app_times(start_date, end_date, phone_to_raw, phone_to_visit_times.keys())
+
         in_location_users = 0
-        not_in_location_users = 0
+        not_in_location_users = len(phones) - len(phone_to_app_times)
         matched_visit_records = 0
 
         for phone, app_times in phone_to_app_times.items():
@@ -69,7 +75,7 @@ class LocationPresenceAnalyticsService:
 
             matched_visit_records += matched_app_events
 
-        users_with_phone = len(phone_to_app_times)
+        users_with_phone = len(phones)
 
         return {
             'start_date': start_date.isoformat(),
@@ -92,18 +98,48 @@ class LocationPresenceAnalyticsService:
             unique_keys.add(self._build_user_key(row.user_id, row.device_id, row.id))
         return len(unique_keys)
 
-    def _build_phone_to_app_times(self, start_date: date, end_date: date) -> Dict[str, List]:
+    def _collect_phones_with_events(self, start_date: date, end_date: date) -> Dict[str, Set[str]]:
+        """Normalized phone -> raw phone strings that have at least one app event in the range."""
+        has_events = DeviceVisitTime.objects.filter(daily_activity=OuterRef('pk'))
+        raw_phones = (
+            DailyDeviceActivity.objects.filter(date__range=(start_date, end_date))
+            .exclude(phone_number='')
+            .filter(Exists(has_events))
+            .order_by()
+            .values_list('phone_number', flat=True)
+            .distinct()
+        )
+
+        mapping: Dict[str, Set[str]] = defaultdict(set)
+        for raw in raw_phones:
+            normalized = self._normalize_phone(raw)
+            if normalized:
+                mapping[normalized].add(raw)
+        return mapping
+
+    def _build_app_times(
+        self,
+        start_date: date,
+        end_date: date,
+        phone_to_raw: Dict[str, Set[str]],
+        phones: Iterable[str],
+        chunk_size: int = 5000,
+    ) -> Dict[str, List]:
+        raw_to_phone = {raw: phone for phone in phones for raw in phone_to_raw.get(phone, ())}
+        raws = list(raw_to_phone)
+
         mapping: Dict[str, List] = defaultdict(list)
-
-        rows = DeviceVisitTime.objects.filter(
-            daily_activity__date__range=(start_date, end_date),
-        ).values_list('daily_activity__phone_number', 'event_time')
-
-        for phone, event_time in rows:
-            normalized_phone = self._normalize_phone(phone)
-            if not normalized_phone:
-                continue
-            mapping[normalized_phone].append(event_time)
+        for offset in range(0, len(raws), chunk_size):
+            rows = (
+                DeviceVisitTime.objects.filter(
+                    daily_activity__date__range=(start_date, end_date),
+                    daily_activity__phone_number__in=raws[offset:offset + chunk_size],
+                )
+                .order_by()
+                .values_list('daily_activity__phone_number', 'event_time')
+            )
+            for raw, event_time in rows.iterator(chunk_size=20000):
+                mapping[raw_to_phone[raw]].append(event_time)
 
         for phone in mapping:
             mapping[phone].sort()

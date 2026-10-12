@@ -1,7 +1,7 @@
 import hashlib
 import json
 from collections import defaultdict
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Dict, List, Optional, Tuple
 
 from django.db import transaction
@@ -111,15 +111,23 @@ class BigDataVisitSyncService:
         if not normalized_phones:
             return {}, 0
 
-        rows = BigDataVisit.objects.filter(
-            time_create__date__range=(start_date, end_date),
-            guest_phone_normalized__in=normalized_phones,
-        ).values_list('guest_phone_normalized', 'time_create')
+        # Filter by an index-friendly time range and match phones in Python: a
+        # `guest_phone_normalized IN (<thousands of phones>)` plus `time_create::date`
+        # forced the database into thousands of random index reads on a cold cache.
+        range_start = timezone.make_aware(datetime.combine(start_date, time.min))
+        range_end = timezone.make_aware(datetime.combine(end_date + timedelta(days=1), time.min))
+        wanted = set(normalized_phones)
+
+        rows = (
+            BigDataVisit.objects.filter(time_create__gte=range_start, time_create__lt=range_end)
+            .order_by()
+            .values_list('guest_phone_normalized', 'time_create')
+        )
 
         mapping: Dict[str, List] = defaultdict(list)
         total = 0
-        for phone, visit_time in rows:
-            if not phone:
+        for phone, visit_time in rows.iterator(chunk_size=20000):
+            if not phone or phone not in wanted:
                 continue
             mapping[phone].append(visit_time)
             total += 1
