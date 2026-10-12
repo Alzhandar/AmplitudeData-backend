@@ -6,7 +6,7 @@ from django.test import SimpleTestCase, TestCase
 from django.utils import timezone
 from rest_framework.test import APIRequestFactory, force_authenticate
 
-from amplitude.models import BigDataVisit, DailyDeviceActivity, DeviceVisitTime
+from amplitude.models import BigDataVisit, DailyDeviceActivity, DeviceVisitTime, LocationPresenceStatsCache
 from amplitude.serializers import MobileRegistrationsStatsQuerySerializer
 from amplitude.services.bigdata_visit_service import BigDataVisitSyncService
 from amplitude.services.location_presence_service import LocationPresenceAnalyticsService
@@ -16,7 +16,7 @@ from amplitude.services.mobile_registrations_stats_service import (
     MobileRegistrationsUpstreamError,
 )
 from amplitude.services.position_directory_service import PositionDirectoryService
-from amplitude.views import MobileRegistrationsStatsViewSet
+from amplitude.views import LocationPresenceStatsViewSet, MobileRegistrationsStatsViewSet
 
 
 class _FakeMobileClient:
@@ -413,3 +413,60 @@ class LocationPresenceCalculationTests(TestCase):
         self.assertEqual(total, 2)
         self.assertEqual(list(mapping), ['77011111111'])
         self.assertEqual(mapping['77011111111'], [_local(day, 0, 0, 0), _local(day, 23, 59, 59)])
+
+
+class LocationPresenceStatsCacheFreshnessTests(TestCase):
+    start = date(2026, 9, 1)
+    end = date(2026, 9, 30)
+
+    def setUp(self):
+        self.factory = APIRequestFactory()
+        self.view = LocationPresenceStatsViewSet.as_view({'get': 'list'})
+
+    def _cache(self, computed_at, payload):
+        row = LocationPresenceStatsCache.objects.create(
+            start_date=self.start, end_date=self.end, window_hours=24, payload=payload,
+        )
+        # updated_at is auto_now; queryset.update() bypasses it
+        LocationPresenceStatsCache.objects.filter(pk=row.pk).update(updated_at=computed_at)
+        return row
+
+    def _get(self, fresh_result):
+        request = self.factory.get(
+            '/api/amplitude/location-presence-stats/',
+            {'start_date': self.start.isoformat(), 'end_date': self.end.isoformat(), 'window_hours': '24'},
+        )
+        force_authenticate(request, user=_FakeUser())
+        with patch('amplitude.views.EmployeeAccessService.allowed_pages_for_iin', return_value=['analytics']):
+            with patch('amplitude.views.LocationPresenceAnalyticsService') as service_cls:
+                service_cls.return_value.calculate.return_value = fresh_result
+                response = self.view(request)
+                return response, service_cls.return_value.calculate
+
+    def test_cache_computed_before_period_end_is_recomputed(self):
+        self._cache(_local(date(2026, 9, 10), 10), {'users_with_phone': 0})
+
+        response, calculate = self._get({'users_with_phone': 25938})
+
+        calculate.assert_called_once()
+        self.assertEqual(response.data['users_with_phone'], 25938)
+        self.assertFalse(response.data['cached'])
+        row = LocationPresenceStatsCache.objects.get(start_date=self.start, end_date=self.end, window_hours=24)
+        self.assertEqual(row.payload['users_with_phone'], 25938)
+
+    def test_cache_computed_after_period_closed_is_served_as_is(self):
+        self._cache(_local(date(2026, 10, 5), 10), {'users_with_phone': 25938})
+
+        response, calculate = self._get({'users_with_phone': -1})
+
+        calculate.assert_not_called()
+        self.assertEqual(response.data['users_with_phone'], 25938)
+        self.assertTrue(response.data['cached'])
+
+    def test_recent_cache_of_an_open_period_is_reused_briefly(self):
+        self._cache(timezone.now() - timedelta(minutes=10), {'users_with_phone': 111})
+
+        response, calculate = self._get({'users_with_phone': -1})
+
+        calculate.assert_not_called()
+        self.assertTrue(response.data['cached'])

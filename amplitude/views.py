@@ -1,5 +1,5 @@
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Dict
 
 from django.contrib.auth import authenticate
@@ -45,6 +45,17 @@ class DailyDeviceActivityViewSet(viewsets.ReadOnlyModelViewSet):
 class LocationPresenceStatsViewSet(viewsets.ViewSet):
     permission_classes = [IsAuthenticated, HasAnalyticsAccess]
     max_sync_range_days = 3
+    # A cached range is final only when it was computed after the period had
+    # closed (+ a day for late-arriving data). Anything computed earlier is only
+    # reused briefly, otherwise a mid-period snapshot would be served forever.
+    cache_late_data_days = 1
+    cache_grace = timedelta(hours=1)
+
+    def _is_cache_usable(self, cache_row, end_date) -> bool:
+        computed_at = cache_row.updated_at
+        if timezone.localtime(computed_at).date() > end_date + timedelta(days=self.cache_late_data_days):
+            return True
+        return timezone.now() - computed_at < self.cache_grace
 
     def list(self, request):
         today = timezone.localdate().isoformat()
@@ -79,7 +90,7 @@ class LocationPresenceStatsViewSet(viewsets.ViewSet):
             window_hours=window_hours,
         ).first()
 
-        if cache_row and not force_refresh:
+        if cache_row and not force_refresh and self._is_cache_usable(cache_row, end_date):
             payload = dict(cache_row.payload or {})
             payload['cached'] = True
             payload['cached_at'] = cache_row.updated_at.isoformat()
