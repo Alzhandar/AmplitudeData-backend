@@ -66,6 +66,24 @@ class MobileClient:
         parsed = self.get('/api/users/stats/new/', params=params)
         return parsed if isinstance(parsed, dict) else {'raw': parsed}
 
+    def list_registrations(
+        self,
+        *,
+        start_date: str,
+        end_date: str,
+        after_id: int = 0,
+        limit: int = 5000,
+    ) -> Dict[str, Any]:
+        """Страница регистраций (id, телефон, время) для аналитики; только для staff-токена."""
+        params: Dict[str, Any] = {
+            'start_date': str(start_date or '').strip(),
+            'end_date': str(end_date or '').strip(),
+            'after_id': int(after_id),
+            'limit': int(limit),
+        }
+        parsed = self.get('/api/users/stats/registrations/', params=params)
+        return parsed if isinstance(parsed, dict) else {'results': [], 'next_after_id': None, 'raw': parsed}
+
     def send_mass_push(
         self,
         phone_numbers: Optional[List[str]],

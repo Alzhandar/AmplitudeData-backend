@@ -7,6 +7,7 @@ from django.contrib.auth import get_user_model
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 from rest_framework import status, viewsets
+from rest_framework.decorators import action
 from rest_framework.authtoken.models import Token
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.views import APIView
@@ -20,6 +21,7 @@ from .serializers import (
     MobileRegistrationsStatsQuerySerializer,
     MobileRegistrationsStatsResponseSerializer,
 )
+from .services.app_metrics_service import GROUP_BY_CHOICES, AppMetricsService
 from .services.employee_access_service import EmployeeAccessService
 from .services.location_presence_service import LocationPresenceAnalyticsService
 from .services.mobile_registrations_stats_service import MobileRegistrationsStatsService, MobileRegistrationsUpstreamError
@@ -31,6 +33,12 @@ class MobileRegistrationsGatewayUnavailable(APIException):
     status_code = status.HTTP_502_BAD_GATEWAY
     default_detail = 'Mobile registrations service is temporarily unavailable.'
     default_code = 'mobile_registrations_gateway_unavailable'
+
+
+class AppMetricsGatewayUnavailable(APIException):
+    status_code = status.HTTP_502_BAD_GATEWAY
+    default_detail = 'Source of app metrics is temporarily unavailable.'
+    default_code = 'app_metrics_gateway_unavailable'
 
 
 class DailyDeviceActivityViewSet(viewsets.ReadOnlyModelViewSet):
@@ -304,3 +312,31 @@ def _build_auth_response(
         'iin': iin,
         'allowed_pages': allowed_pages,
     }
+
+
+class AppMetricsViewSet(viewsets.ViewSet):
+    """Mobile app registrations and ticket sales per week or month for the analytics page."""
+
+    permission_classes = [IsAuthenticated, HasAnalyticsAccess]
+
+    @staticmethod
+    def _parse_params(request):
+        group_by = request.query_params.get('group_by') or 'week'
+        if group_by not in GROUP_BY_CHOICES:
+            raise ValidationError({'group_by': f'Allowed values: {", ".join(GROUP_BY_CHOICES)}'})
+        refresh = (request.query_params.get('refresh') or '0').strip().lower() in {'1', 'true', 'yes'}
+        return group_by, refresh
+
+    @action(detail=False, methods=['get'], url_path='registrations')
+    def registrations(self, request):
+        group_by, refresh = self._parse_params(request)
+        return Response(AppMetricsService().registrations(group_by, refresh=refresh))
+
+    @action(detail=False, methods=['get'], url_path='tickets')
+    def tickets(self, request):
+        group_by, refresh = self._parse_params(request)
+        try:
+            return Response(AppMetricsService().tickets(group_by, refresh=refresh))
+        except Exception as exc:
+            logger.exception('App metrics tickets upstream failure', extra={'group_by': group_by})
+            raise AppMetricsGatewayUnavailable(str(exc)) from exc

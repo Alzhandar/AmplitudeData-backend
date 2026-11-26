@@ -194,6 +194,14 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'amplitude.tasks.run_scheduled_sync',
         'schedule': timedelta(hours=1),
     },
+    'sync-mobile-registrations': {
+        'task': 'amplitude.tasks.sync_mobile_registrations',
+        'schedule': timedelta(minutes=30),
+    },
+    'sync-phone-activity': {
+        'task': 'amplitude.tasks.sync_phone_activity',
+        'schedule': timedelta(minutes=30),
+    },
     'collect-kid-birthdays-at-1am': {
         'task': 'notifications.tasks.collect_kid_birthdays_task',
         'schedule': crontab(minute='*'),

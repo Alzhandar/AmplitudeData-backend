@@ -5,6 +5,7 @@ from .views import (
 	AuthLoginView,
 	AuthLogoutView,
 	AuthMeView,
+	AppMetricsViewSet,
 	AuthRegisterView,
 	DailyDeviceActivityViewSet,
 	MobileRegistrationsStatsViewSet,
@@ -14,6 +15,7 @@ from .views import (
 router = DefaultRouter()
 router.register('amplitude/today-mobile-activity', DailyDeviceActivityViewSet, basename='today-mobile-activity')
 router.register('amplitude/location-presence-stats', LocationPresenceStatsViewSet, basename='location-presence-stats')
+router.register('amplitude/app-metrics', AppMetricsViewSet, basename='app-metrics')
 router.register('amplitude/mobile-registrations-stats', MobileRegistrationsStatsViewSet, basename='mobile-registrations-stats')
 
 urlpatterns = router.urls

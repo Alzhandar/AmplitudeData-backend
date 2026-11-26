@@ -183,3 +183,53 @@ class LocationPresenceStatsCache(models.Model):
 
     def __str__(self) -> str:
         return f'{self.start_date}..{self.end_date} ({self.window_hours}h)'
+
+
+class MobileRegistration(models.Model):
+    """Registration in the mobile app, copied from the app backend."""
+
+    class Country(models.TextChoices):
+        KZ = 'KZ', 'Казахстан'
+        UZ = 'UZ', 'Узбекистан'
+        OTHER = 'OTHER', 'Другая'
+
+    mobile_user_id = models.PositiveBigIntegerField(unique=True, verbose_name='ID пользователя в приложении')
+    phone_normalized = models.CharField(max_length=32, db_index=True, verbose_name='Телефон (normalized)')
+    country = models.CharField(max_length=8, choices=Country.choices, verbose_name='Страна')
+    registered_at = models.DateTimeField(verbose_name='Время регистрации')
+    registered_date = models.DateField(db_index=True, verbose_name='Дата регистрации (местная)')
+    registration_device_id = models.CharField(max_length=255, blank=True, default='', verbose_name='ID устройства регистрации')
+    synced_at = models.DateTimeField(auto_now_add=True, verbose_name='Загружено')
+
+    class Meta:
+        ordering = ('mobile_user_id',)
+        verbose_name = 'Регистрация в приложении'
+        verbose_name_plural = 'Регистрации в приложении'
+
+    def __str__(self) -> str:
+        return f'{self.mobile_user_id} | {self.phone_normalized} | {self.registered_date}'
+
+
+class PhoneActivity(models.Model):
+    """Latest local day with any Amplitude event for a phone number."""
+
+    phone_normalized = models.CharField(max_length=32, unique=True, verbose_name='Телефон (normalized)')
+    last_active_date = models.DateField(verbose_name='Последний день с событием')
+
+    class Meta:
+        verbose_name = 'Активность номера'
+        verbose_name_plural = 'Активность номеров'
+
+    def __str__(self) -> str:
+        return f'{self.phone_normalized} | {self.last_active_date}'
+
+
+class PhoneActivityCursor(models.Model):
+    """Single row: first UTC hour of Amplitude data not yet merged into PhoneActivity."""
+
+    synced_through = models.DateTimeField(verbose_name='Загружено до (UTC)')
+    updated_at = models.DateTimeField(auto_now=True, verbose_name='Обновлено')
+
+    class Meta:
+        verbose_name = 'Курсор загрузки активности'
+        verbose_name_plural = 'Курсор загрузки активности'

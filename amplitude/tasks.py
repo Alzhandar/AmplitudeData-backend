@@ -6,6 +6,8 @@ from django.utils import timezone
 
 from amplitude.models import AmplitudeSyncSchedule, DailyDeviceActivity
 from amplitude.services.bigdata_visit_service import BigDataVisitSyncService
+from amplitude.services.mobile_registration_sync_service import MobileRegistrationSyncService
+from amplitude.services.phone_activity_sync_service import PhoneActivitySyncService
 from amplitude.services.sync_service import AmplitudeSyncService
 
 logger = logging.getLogger(__name__)
@@ -50,3 +52,15 @@ def run_scheduled_sync(self):
         schedule.last_run_at = now
         schedule.save(update_fields=['last_run_at', 'updated_at'])
         return {'status': 'ok', 'result': result, 'bigdata': bigdata_result}
+
+
+@shared_task(bind=True, autoretry_for=(Exception,), retry_backoff=True, retry_kwargs={'max_retries': 3})
+def sync_mobile_registrations(self):
+    logger.info('sync_mobile_registrations_started')
+    return MobileRegistrationSyncService().sync()
+
+
+@shared_task(bind=True, autoretry_for=(Exception,), retry_backoff=True, retry_kwargs={'max_retries': 3})
+def sync_phone_activity(self):
+    logger.info('sync_phone_activity_started')
+    return PhoneActivitySyncService().sync_recent()
