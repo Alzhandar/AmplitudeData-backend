@@ -1,5 +1,5 @@
 import logging
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, Dict
 
 from django.contrib.auth import authenticate
@@ -315,28 +315,57 @@ def _build_auth_response(
 
 
 class AppMetricsViewSet(viewsets.ViewSet):
-    """Mobile app registrations and ticket sales per week or month for the analytics page."""
+    """Mobile app registrations and ticket sales per day, week or month for the analytics page."""
 
     permission_classes = [IsAuthenticated, HasAnalyticsAccess]
 
     @staticmethod
-    def _parse_params(request):
+    def _parse_date(request, name):
+        raw = (request.query_params.get(name) or '').strip()
+        if not raw:
+            return None
+        try:
+            return date.fromisoformat(raw)
+        except ValueError:
+            raise ValidationError({name: 'Use the YYYY-MM-DD format.'})
+
+    @classmethod
+    def _parse_params(cls, request):
         group_by = request.query_params.get('group_by') or 'week'
         if group_by not in GROUP_BY_CHOICES:
             raise ValidationError({'group_by': f'Allowed values: {", ".join(GROUP_BY_CHOICES)}'})
         refresh = (request.query_params.get('refresh') or '0').strip().lower() in {'1', 'true', 'yes'}
-        return group_by, refresh
+        start_date = cls._parse_date(request, 'start_date')
+        end_date = cls._parse_date(request, 'end_date')
+        if start_date and end_date and start_date > end_date:
+            raise ValidationError({'end_date': 'end_date must not be before start_date.'})
+        return group_by, refresh, start_date, end_date
 
     @action(detail=False, methods=['get'], url_path='registrations')
     def registrations(self, request):
-        group_by, refresh = self._parse_params(request)
-        return Response(AppMetricsService().registrations(group_by, refresh=refresh))
+        group_by, refresh, start_date, end_date = self._parse_params(request)
+        return Response(
+            AppMetricsService().registrations(group_by, refresh=refresh, start_date=start_date, end_date=end_date)
+        )
 
     @action(detail=False, methods=['get'], url_path='tickets')
     def tickets(self, request):
-        group_by, refresh = self._parse_params(request)
+        group_by, refresh, start_date, end_date = self._parse_params(request)
         try:
-            return Response(AppMetricsService().tickets(group_by, refresh=refresh))
+            return Response(
+                AppMetricsService().tickets(group_by, refresh=refresh, start_date=start_date, end_date=end_date)
+            )
         except Exception as exc:
             logger.exception('App metrics tickets upstream failure', extra={'group_by': group_by})
+            raise AppMetricsGatewayUnavailable(str(exc)) from exc
+
+    @action(detail=False, methods=['get'], url_path='coupons')
+    def coupons(self, request):
+        group_by, refresh, start_date, end_date = self._parse_params(request)
+        try:
+            return Response(
+                AppMetricsService().coupons(group_by, refresh=refresh, start_date=start_date, end_date=end_date)
+            )
+        except Exception as exc:
+            logger.exception('App metrics coupons upstream failure', extra={'group_by': group_by})
             raise AppMetricsGatewayUnavailable(str(exc)) from exc

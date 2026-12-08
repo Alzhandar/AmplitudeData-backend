@@ -73,6 +73,20 @@ class AvatariyaClient:
         self._raise_for_status(response)
         return response.json()
 
+    def get_coupon_analytics(self, group_by: str, start_date: str, end_date: str, timeout_seconds: int = 90) -> Dict:
+        """Купоны выбранных маркетинговых акций по дням/неделям/месяцам (Казахстан и Узбекистан)."""
+        if not self.bearer_token:
+            raise ValueError('AVATARIYA_BEARER_TOKEN must be set')
+
+        response = requests.get(
+            f'{self.base_url}/analytics/coupons/',
+            params={'group_by': group_by, 'start_date': start_date, 'end_date': end_date},
+            headers=self._headers(),
+            timeout=max(self.timeout_seconds, timeout_seconds),
+        )
+        self._raise_for_status(response)
+        return response.json()
+
     def get_kids_by_dob_day(self, dob_day: str) -> List[Dict]:
         """Return all kids with the given birthday day (format: 'DD-MM', e.g. '16-02')."""
         params = {'dob_day': dob_day}

@@ -12,18 +12,24 @@ from amplitude.models import MobileRegistration, PhoneActivity, PhoneActivityCur
 from amplitude.services.mobile_registration_sync_service import REPORT_START_DATE
 from utils.avatariya_client import AvatariyaClient
 
-GROUP_BY_CHOICES = ('week', 'month')
+GROUP_BY_CHOICES = ('day', 'week', 'month')
 COUNTRIES = ('kz', 'uz')
 CACHE_SECONDS = 10 * 60
 STAFF_DEVICE_LIMIT = 5
+COUPON_ROW_METRICS = ('created', 'used')
+COUPON_SALE_METRICS = ('created', 'used', 'used_from_created', 'active', 'free', 'expired', 'used_undated')
 UUID_PATTERN = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', re.IGNORECASE)
 
 
 def period_start(day: date, group_by: str) -> date:
+    if group_by == 'day':
+        return day
     return day - timedelta(days=day.weekday()) if group_by == 'week' else day.replace(day=1)
 
 
 def period_end(start: date, group_by: str) -> date:
+    if group_by == 'day':
+        return start
     if group_by == 'week':
         return start + timedelta(days=6)
     return start.replace(day=calendar.monthrange(start.year, start.month)[1])
@@ -59,31 +65,55 @@ class _RegistrationCell:
 
 
 class AppMetricsService:
-    """Mobile app metrics for the analytics page: registrations and ticket sales per week or month."""
+    """Mobile app metrics for the analytics page: registrations and ticket sales per day, week or month."""
 
     def __init__(self, avatariya_client: Optional[AvatariyaClient] = None) -> None:
         self.avatariya_client = avatariya_client or AvatariyaClient()
 
-    def registrations(self, group_by: str, refresh: bool = False) -> Dict[str, Any]:
-        return self._cached('registrations', group_by, refresh, self._build_registrations)
+    def registrations(
+        self, group_by: str, refresh: bool = False, start_date: Optional[date] = None, end_date: Optional[date] = None
+    ) -> Dict[str, Any]:
+        return self._cached('registrations', group_by, refresh, start_date, end_date, self._build_registrations)
 
-    def tickets(self, group_by: str, refresh: bool = False) -> Dict[str, Any]:
-        return self._cached('tickets', group_by, refresh, self._build_tickets)
+    def tickets(
+        self, group_by: str, refresh: bool = False, start_date: Optional[date] = None, end_date: Optional[date] = None
+    ) -> Dict[str, Any]:
+        return self._cached('tickets', group_by, refresh, start_date, end_date, self._build_tickets)
+
+    def coupons(
+        self, group_by: str, refresh: bool = False, start_date: Optional[date] = None, end_date: Optional[date] = None
+    ) -> Dict[str, Any]:
+        return self._cached('coupons', group_by, refresh, start_date, end_date, self._build_coupons)
 
     @staticmethod
-    def _cached(name: str, group_by: str, refresh: bool, build) -> Dict[str, Any]:
+    def _range(start_date: Optional[date], end_date: Optional[date]) -> Tuple[date, date]:
+        today = timezone.localdate()
+        return max(start_date or REPORT_START_DATE, REPORT_START_DATE), min(end_date or today, today)
+
+    @classmethod
+    def _cached(cls, name: str, group_by: str, refresh: bool, start_date, end_date, build) -> Dict[str, Any]:
         if group_by not in GROUP_BY_CHOICES:
             raise ValueError(f'group_by must be one of {GROUP_BY_CHOICES}')
-        key = f'app_metrics:{name}:{group_by}'
+        start, end = cls._range(start_date, end_date)
+        key = f'app_metrics:{name}:{group_by}:{start.isoformat()}:{end.isoformat()}'
         if not refresh:
             cached = cache.get(key)
             if cached is not None:
                 return cached
-        payload = build(group_by)
+        payload = build(group_by, start, end)
         cache.set(key, payload, CACHE_SECONDS)
         return payload
 
-    def _build_registrations(self, group_by: str) -> Dict[str, Any]:
+    @staticmethod
+    def _period_row(start: date, end: date, range_start: date, range_end: date, today: date) -> Dict[str, Any]:
+        return {
+            'period_start': start.isoformat(),
+            'period_end': end.isoformat(),
+            'in_progress': end >= today,
+            'partial': start < range_start or (end > range_end and range_end < today),
+        }
+
+    def _build_registrations(self, group_by: str, start: date, end: date) -> Dict[str, Any]:
         today = timezone.localdate()
         registrations = list(
             MobileRegistration.objects.filter(registered_date__gte=REPORT_START_DATE).values_list(
@@ -94,27 +124,36 @@ class AppMetricsService:
         last_active = dict(PhoneActivity.objects.values_list('phone_normalized', 'last_active_date'))
 
         cells: Dict[Tuple[date, str], _RegistrationCell] = defaultdict(_RegistrationCell)
+        totals: Dict[str, _RegistrationCell] = {country: _RegistrationCell() for country in COUNTRIES}
         for phone, registered_date, country, device in registrations:
-            if country not in ('KZ', 'UZ'):
+            if country not in ('KZ', 'UZ') or not start <= registered_date <= end:
                 continue
-            cell = cells[(period_start(registered_date, group_by), country.lower())]
-            cell.total += 1
-            if (period_start(registered_date, 'week'), device) in staff_weeks:
-                cell.excluded += 1
-                cell.staff_devices.add(device)
-            elif last_active.get(phone, date.min) > registered_date:
-                cell.returned += 1
+            code = country.lower()
+            targets = (cells[(period_start(registered_date, group_by), code)], totals[code])
+            is_staff = (period_start(registered_date, 'week'), device) in staff_weeks
+            returned = not is_staff and last_active.get(phone, date.min) > registered_date
+            for cell in targets:
+                cell.total += 1
+                if is_staff:
+                    cell.excluded += 1
+                    cell.staff_devices.add(device)
+                elif returned:
+                    cell.returned += 1
 
         rows = []
-        for start, end in iter_periods(group_by, REPORT_START_DATE, today):
-            row = {'period_start': start.isoformat(), 'period_end': end.isoformat(), 'in_progress': end >= today}
-            for country in COUNTRIES:
-                row[country] = cells.get((start, country), _RegistrationCell()).as_dict()
-            rows.append(row)
+        if start <= end:
+            for period, period_finish in iter_periods(group_by, start, end):
+                row = self._period_row(period, period_finish, start, end, today)
+                for country in COUNTRIES:
+                    row[country] = cells.get((period, country), _RegistrationCell()).as_dict()
+                rows.append(row)
 
         return {
             'group_by': group_by,
+            'start_date': start.isoformat(),
+            'end_date': end.isoformat(),
             'rows': rows,
+            'totals': {country: totals[country].as_dict() for country in COUNTRIES},
             'registrations_synced_at': self._latest_sync_time(),
             'activity_through': self._activity_through(),
         }
@@ -141,38 +180,123 @@ class AppMetricsService:
             return None
         return timezone.localtime(cursor.synced_through - timedelta(hours=1)).date().isoformat()
 
-    def _build_tickets(self, group_by: str) -> Dict[str, Any]:
+    def _build_tickets(self, group_by: str, start: date, end: date) -> Dict[str, Any]:
         today = timezone.localdate()
+        empty = {'buyers': 0, 'tickets': 0, 'money': 0.0}
+        if start > end:
+            return self._tickets_payload(group_by, start, end, [], {c: dict(empty) for c in COUNTRIES}, {})
+
         upstream = self.avatariya_client.get_mobile_tickets_analytics(
-            group_by=group_by,
-            start_date=REPORT_START_DATE.isoformat(),
-            end_date=today.isoformat(),
+            group_by=group_by, start_date=start.isoformat(), end_date=end.isoformat(),
         )
 
         by_period: Dict[str, Dict[str, Dict[str, Any]]] = {}
         currencies = {}
+        totals = {}
         for country in COUNTRIES:
             block = upstream.get(country) or {}
             currencies[country] = block.get('currency') or ''
-            for item in block.get('rows') or []:
-                by_period.setdefault(item['period_start'], {})[country] = {
+            country_rows = [
+                {
                     'buyers': int(item.get('buyers') or 0),
                     'tickets': int(item.get('tickets') or 0),
                     'money': float(item.get('money') or 0),
+                    'period_start': item['period_start'],
                 }
+                for item in block.get('rows') or []
+            ]
+            for item in country_rows:
+                by_period.setdefault(item['period_start'], {})[country] = {k: item[k] for k in empty}
+            totals[country] = self._tickets_total(block.get('totals'), country_rows)
 
-        empty = {'buyers': 0, 'tickets': 0, 'money': 0.0}
         rows = []
-        for start, end in iter_periods(group_by, REPORT_START_DATE, today):
-            found = by_period.get(start.isoformat(), {})
-            row = {'period_start': start.isoformat(), 'period_end': end.isoformat(), 'in_progress': end >= today}
+        for period, period_finish in iter_periods(group_by, start, end):
+            found = by_period.get(period.isoformat(), {})
+            row = self._period_row(period, period_finish, start, end, today)
             for country in COUNTRIES:
                 row[country] = found.get(country, dict(empty))
             rows.append(row)
 
+        return self._tickets_payload(group_by, start, end, rows, totals, currencies)
+
+    @staticmethod
+    def _tickets_total(upstream_total: Optional[Dict[str, Any]], country_rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+        if upstream_total:
+            return {
+                'buyers': int(upstream_total.get('buyers') or 0),
+                'tickets': int(upstream_total.get('tickets') or 0),
+                'money': float(upstream_total.get('money') or 0),
+            }
+        return {
+            'buyers': sum(item['buyers'] for item in country_rows),
+            'tickets': sum(item['tickets'] for item in country_rows),
+            'money': sum(item['money'] for item in country_rows),
+        }
+
+    @staticmethod
+    def _tickets_payload(group_by, start, end, rows, totals, currencies) -> Dict[str, Any]:
         return {
             'group_by': group_by,
+            'start_date': start.isoformat(),
+            'end_date': end.isoformat(),
             'rows': rows,
-            'currencies': currencies,
+            'totals': totals,
+            'currencies': {country: currencies.get(country, '') for country in COUNTRIES},
+            'generated_at': timezone.localtime(timezone.now()).isoformat(),
+        }
+
+    def _build_coupons(self, group_by: str, start: date, end: date) -> Dict[str, Any]:
+        today = timezone.localdate()
+        upstream: Dict[str, Any] = {}
+        if start <= end:
+            upstream = self.avatariya_client.get_coupon_analytics(
+                group_by=group_by, start_date=start.isoformat(), end_date=end.isoformat(),
+            )
+
+        groups = [
+            {'key': item['key'], 'label': item.get('label') or item['key'], 'default_on': bool(item.get('default_on', True))}
+            for item in upstream.get('groups') or []
+        ]
+        sales = [
+            {'id': int(item['id']), 'group': item['group'], 'name': item.get('name') or str(item['id'])}
+            for item in upstream.get('sales') or []
+        ]
+
+        by_period = {
+            country: {item['period_start']: item.get('groups') or {} for item in (upstream.get(country) or {}).get('rows') or []}
+            for country in COUNTRIES
+        }
+        rows = []
+        if start <= end:
+            for period, period_finish in iter_periods(group_by, start, end):
+                row = self._period_row(period, period_finish, start, end, today)
+                for country in COUNTRIES:
+                    found = by_period[country].get(period.isoformat(), {})
+                    row[country] = {
+                        group['key']: {
+                            metric: int((found.get(group['key']) or {}).get(metric) or 0) for metric in COUPON_ROW_METRICS
+                        }
+                        for group in groups
+                    }
+                rows.append(row)
+
+        sale_stats = {
+            country: {
+                str(sale['id']): {
+                    metric: int(((upstream.get(country) or {}).get('sales') or {}).get(str(sale['id']), {}).get(metric) or 0)
+                    for metric in COUPON_SALE_METRICS
+                }
+                for sale in sales
+            }
+            for country in COUNTRIES
+        }
+        return {
+            'group_by': group_by,
+            'start_date': start.isoformat(),
+            'end_date': end.isoformat(),
+            'groups': groups,
+            'sales': sales,
+            'rows': rows,
+            'sale_stats': sale_stats,
             'generated_at': timezone.localtime(timezone.now()).isoformat(),
         }
