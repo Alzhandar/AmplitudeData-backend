@@ -2,7 +2,7 @@ from collections import defaultdict
 from datetime import date
 from typing import Dict, Iterable, List, Optional, Set
 
-from django.db.models import Exists, OuterRef
+from django.db.models import Exists, Max, OuterRef
 
 from amplitude.models import DailyDeviceActivity, DeviceVisitTime
 from amplitude.services.bigdata_visit_service import BigDataVisitSyncService
@@ -24,6 +24,9 @@ class LocationPresenceAnalyticsService:
             date__range=(start_date, end_date),
         ).only('id', 'user_id', 'device_id', 'phone_number')
 
+        source_through = DailyDeviceActivity.objects.filter(date__lte=end_date).aggregate(value=Max('date'))['value']
+        app_events_total = DeviceVisitTime.objects.filter(daily_activity__date__range=(start_date, end_date)).count()
+
         users_without_phone = self._count_users_without_phone(daily_rows)
         phone_to_raw = self._collect_phones_with_events(start_date, end_date)
 
@@ -34,12 +37,22 @@ class LocationPresenceAnalyticsService:
                 'end_date': end_date.isoformat(),
                 'window_hours': window_hours,
                 'unique_users_total': users_without_phone,
+                'activity_identities_total': users_without_phone,
                 'users_with_phone': 0,
+                'identified_users_total': 0,
                 'users_without_phone': users_without_phone,
                 'in_location_users': 0,
                 'not_in_location_users': 0,
+                'users_with_any_matched_event': 0,
+                'users_without_any_matched_event': 0,
+                'users_with_majority_matched_events': 0,
                 'visit_records_total': 0,
                 'matched_visit_records': 0,
+                'bigdata_visits_total': 0,
+                'matched_app_events': 0,
+                'app_events_total': app_events_total,
+                'matching_rule': 'any_event_within_window',
+                'source_through': source_through.isoformat() if source_through else None,
             }
 
         if auto_sync:
@@ -60,34 +73,53 @@ class LocationPresenceAnalyticsService:
 
         in_location_users = 0
         not_in_location_users = len(phones) - len(phone_to_app_times)
-        matched_visit_records = 0
+        users_with_any_matched_event = 0
+        matched_app_events_total = 0
 
         for phone, app_times in phone_to_app_times.items():
             visit_times = phone_to_visit_times.get(phone, [])
-            matched_app_events = self._count_matches_within_window(app_times, visit_times, window_hours)
-            unmatched_app_events = len(app_times) - matched_app_events
+            matched_for_phone = self._count_matches_within_window(app_times, visit_times, window_hours)
+            unmatched_app_events = len(app_times) - matched_for_phone
+
+            if matched_for_phone > 0:
+                users_with_any_matched_event += 1
 
             # Majority rule per user: classify as in-location only when matched events prevail.
-            if matched_app_events > unmatched_app_events:
+            if matched_for_phone > unmatched_app_events:
                 in_location_users += 1
             else:
                 not_in_location_users += 1
 
-            matched_visit_records += matched_app_events
+            matched_app_events_total += matched_for_phone
 
         users_with_phone = len(phones)
+        users_without_any_matched_event = users_with_phone - users_with_any_matched_event
 
         return {
             'start_date': start_date.isoformat(),
             'end_date': end_date.isoformat(),
             'window_hours': window_hours,
             'unique_users_total': users_with_phone + users_without_phone,
+            'activity_identities_total': users_with_phone + users_without_phone,
             'users_with_phone': users_with_phone,
+            'identified_users_total': users_with_phone,
             'users_without_phone': users_without_phone,
+            # Kept for backward compatibility. These two fields use the old
+            # "matched events are the majority" classification.
             'in_location_users': in_location_users,
             'not_in_location_users': not_in_location_users,
+            'users_with_any_matched_event': users_with_any_matched_event,
+            'users_without_any_matched_event': users_without_any_matched_event,
+            'users_with_majority_matched_events': in_location_users,
+            # Kept for backward compatibility; despite the old name this is a
+            # count of matched app events, not a count of BigData visits.
             'visit_records_total': visits_total,
-            'matched_visit_records': matched_visit_records,
+            'matched_visit_records': matched_app_events_total,
+            'bigdata_visits_total': visits_total,
+            'matched_app_events': matched_app_events_total,
+            'app_events_total': app_events_total,
+            'matching_rule': 'any_event_within_window',
+            'source_through': source_through.isoformat() if source_through else None,
         }
 
     def _count_users_without_phone(self, daily_rows: Iterable[DailyDeviceActivity]) -> int:

@@ -21,6 +21,7 @@ from .serializers import (
     MobileRegistrationsStatsQuerySerializer,
     MobileRegistrationsStatsResponseSerializer,
 )
+from .services.app_events_service import DEFAULT_LIMIT, MAX_LIMIT, AppEventsService
 from .services.app_metrics_service import GROUP_BY_CHOICES, AppMetricsService
 from .services.employee_access_service import EmployeeAccessService
 from .services.location_presence_service import LocationPresenceAnalyticsService
@@ -65,6 +66,20 @@ class LocationPresenceStatsViewSet(viewsets.ViewSet):
             return True
         return timezone.now() - computed_at < self.cache_grace
 
+    @staticmethod
+    def _response_payload(payload, *, cached, computed_at):
+        result = dict(payload or {})
+        timestamp = timezone.localtime(computed_at).isoformat()
+        result.update(
+            {
+                'cached': cached,
+                'cached_at': timestamp,
+                'computed_at': timestamp,
+                'scope_country': 'all',
+            }
+        )
+        return result
+
     def list(self, request):
         today = timezone.localdate().isoformat()
         raw_start = request.query_params.get('start_date') or request.query_params.get('date') or today
@@ -99,10 +114,13 @@ class LocationPresenceStatsViewSet(viewsets.ViewSet):
         ).first()
 
         if cache_row and not force_refresh and self._is_cache_usable(cache_row, end_date):
-            payload = dict(cache_row.payload or {})
-            payload['cached'] = True
-            payload['cached_at'] = cache_row.updated_at.isoformat()
-            return Response(payload)
+            return Response(
+                self._response_payload(
+                    cache_row.payload,
+                    cached=True,
+                    computed_at=cache_row.updated_at,
+                )
+            )
 
         if auto_sync and range_days > self.max_sync_range_days:
             raise ValidationError(
@@ -125,17 +143,19 @@ class LocationPresenceStatsViewSet(viewsets.ViewSet):
         except ValueError as exc:
             raise ValidationError({'detail': str(exc)}) from exc
 
-        LocationPresenceStatsCache.objects.update_or_create(
+        cache_row, _ = LocationPresenceStatsCache.objects.update_or_create(
             start_date=start_date,
             end_date=end_date,
             window_hours=window_hours,
             defaults={'payload': result},
         )
-
-        result = dict(result)
-        result['cached'] = False
-
-        return Response(result)
+        return Response(
+            self._response_payload(
+                result,
+                cached=False,
+                computed_at=cache_row.updated_at,
+            )
+        )
 
 
 class MobileRegistrationsStatsViewSet(viewsets.ViewSet):
@@ -368,4 +388,24 @@ class AppMetricsViewSet(viewsets.ViewSet):
             )
         except Exception as exc:
             logger.exception('App metrics coupons upstream failure', extra={'group_by': group_by})
+            raise AppMetricsGatewayUnavailable(str(exc)) from exc
+
+    @action(detail=False, methods=['get'], url_path='events')
+    def events(self, request):
+        _, refresh, start_date, end_date = self._parse_params(request)
+        query = (request.query_params.get('q') or '').strip()[:100]
+        try:
+            limit = int(request.query_params.get('limit') or DEFAULT_LIMIT)
+        except ValueError:
+            raise ValidationError({'limit': 'limit must be a number.'})
+        if not 1 <= limit <= MAX_LIMIT:
+            raise ValidationError({'limit': f'limit must be between 1 and {MAX_LIMIT}.'})
+        try:
+            return Response(
+                AppEventsService().events(
+                    start_date=start_date, end_date=end_date, query=query, limit=limit, refresh=refresh
+                )
+            )
+        except Exception as exc:
+            logger.exception('App metrics events upstream failure')
             raise AppMetricsGatewayUnavailable(str(exc)) from exc

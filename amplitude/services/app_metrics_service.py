@@ -16,8 +16,8 @@ GROUP_BY_CHOICES = ('day', 'week', 'month')
 COUNTRIES = ('kz', 'uz')
 CACHE_SECONDS = 10 * 60
 STAFF_DEVICE_LIMIT = 5
-COUPON_ROW_METRICS = ('created', 'used')
-COUPON_SALE_METRICS = ('created', 'used', 'used_from_created', 'active', 'free', 'expired', 'used_undated')
+COUPON_ROW_METRICS = ('issued', 'used')
+COUPON_SALE_METRICS = ('issued', 'used', 'used_from_issued', 'active', 'expired', 'used_undated')
 UUID_PATTERN = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', re.IGNORECASE)
 
 
@@ -99,8 +99,20 @@ class AppMetricsService:
         if not refresh:
             cached = cache.get(key)
             if cached is not None:
-                return cached
-        payload = build(group_by, start, end)
+                result = dict(cached)
+                result['cached'] = True
+                return result
+        payload = dict(build(group_by, start, end))
+        computed_at = payload.get('generated_at') or timezone.localtime(timezone.now()).isoformat()
+        payload.update(
+            {
+                'generated_at': computed_at,
+                'computed_at': computed_at,
+                'cached_at': computed_at,
+                'cached': False,
+                'scope_country': 'kz_uz',
+            }
+        )
         cache.set(key, payload, CACHE_SECONDS)
         return payload
 
@@ -152,6 +164,7 @@ class AppMetricsService:
             'group_by': group_by,
             'start_date': start.isoformat(),
             'end_date': end.isoformat(),
+            'available_from': REPORT_START_DATE.isoformat(),
             'rows': rows,
             'totals': {country: totals[country].as_dict() for country in COUNTRIES},
             'registrations_synced_at': self._latest_sync_time(),
@@ -239,6 +252,7 @@ class AppMetricsService:
             'group_by': group_by,
             'start_date': start.isoformat(),
             'end_date': end.isoformat(),
+            'available_from': REPORT_START_DATE.isoformat(),
             'rows': rows,
             'totals': totals,
             'currencies': {country: currencies.get(country, '') for country in COUNTRIES},
@@ -294,6 +308,7 @@ class AppMetricsService:
             'group_by': group_by,
             'start_date': start.isoformat(),
             'end_date': end.isoformat(),
+            'available_from': REPORT_START_DATE.isoformat(),
             'groups': groups,
             'sales': sales,
             'rows': rows,
