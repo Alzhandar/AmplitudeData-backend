@@ -390,6 +390,15 @@ class AppMetricsViewSet(viewsets.ViewSet):
             logger.exception('App metrics coupons upstream failure', extra={'group_by': group_by})
             raise AppMetricsGatewayUnavailable(str(exc)) from exc
 
+    @action(detail=False, methods=['get'], url_path='visit-cohorts')
+    def visit_cohorts(self, request):
+        refresh = (request.query_params.get('refresh') or '0').strip().lower() in {'1', 'true', 'yes'}
+        try:
+            return Response(AppMetricsService().visit_cohorts(refresh=refresh))
+        except Exception as exc:
+            logger.exception('App metrics visit cohorts upstream failure')
+            raise AppMetricsGatewayUnavailable(str(exc)) from exc
+
     @action(detail=False, methods=['get'], url_path='events')
     def events(self, request):
         _, refresh, start_date, end_date = self._parse_params(request)

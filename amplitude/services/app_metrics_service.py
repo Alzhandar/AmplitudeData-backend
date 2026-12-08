@@ -16,6 +16,8 @@ GROUP_BY_CHOICES = ('day', 'week', 'month')
 COUNTRIES = ('kz', 'uz')
 CACHE_SECONDS = 10 * 60
 STAFF_DEVICE_LIMIT = 5
+VISIT_COHORT_CACHE_SECONDS = 60 * 60
+VISIT_COHORT_SCOPES = ('kz', 'uz', 'all')
 COUPON_ROW_METRICS = ('issued', 'used')
 COUPON_SALE_METRICS = ('issued', 'used', 'used_from_issued', 'active', 'expired', 'used_undated')
 UUID_PATTERN = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', re.IGNORECASE)
@@ -84,6 +86,62 @@ class AppMetricsService:
         self, group_by: str, refresh: bool = False, start_date: Optional[date] = None, end_date: Optional[date] = None
     ) -> Dict[str, Any]:
         return self._cached('coupons', group_by, refresh, start_date, end_date, self._build_coupons)
+
+    def visit_cohorts(self, refresh: bool = False) -> Dict[str, Any]:
+        """New guests by the month of their first visit and how fast they came back (cumulative and by interval).
+
+        The cohorts start in January 2026 and do not depend on the page period. Counting visits of the whole
+        history takes a while, so the result is kept for an hour.
+        """
+        key = 'app_metrics:visit_cohorts'
+        if not refresh:
+            cached = cache.get(key)
+            if cached is not None:
+                result = dict(cached)
+                result['cached'] = True
+                return result
+        payload = self._build_visit_cohorts()
+        cache.set(key, payload, VISIT_COHORT_CACHE_SECONDS)
+        return payload
+
+    @staticmethod
+    def _count(value: Any) -> Optional[int]:
+        return None if value is None else int(value)
+
+    @classmethod
+    def _visit_cohort(cls, item: Dict[str, Any], days: List[int], bucket_keys: List[str]) -> Dict[str, Any]:
+        cumulative = item.get('cumulative') or {}
+        intervals = item.get('intervals') or {}
+        return {
+            'month': item['month'],
+            'in_progress': bool(item.get('in_progress')),
+            'users': int(item.get('users') or 0),
+            'returned': int(item.get('returned') or 0),
+            'cumulative': {str(day): cls._count(cumulative.get(str(day))) for day in days},
+            'intervals': {key: int(intervals.get(key) or 0) for key in bucket_keys},
+        }
+
+    def _build_visit_cohorts(self) -> Dict[str, Any]:
+        upstream = self.avatariya_client.get_visit_cohorts()
+        days = [int(day) for day in upstream.get('cumulative_days') or []]
+        buckets = [{'key': item['key'], 'label': item.get('label') or item['key']} for item in upstream.get('buckets') or []]
+        bucket_keys = [item['key'] for item in buckets] + ['not_returned']
+        computed_at = timezone.localtime(timezone.now()).isoformat()
+        payload = {
+            'start_date': upstream.get('start_date'),
+            'cumulative_days': days,
+            'buckets': buckets,
+            **{
+                scope: [self._visit_cohort(item, days, bucket_keys) for item in upstream.get(scope) or []]
+                for scope in VISIT_COHORT_SCOPES
+            },
+            'generated_at': upstream.get('generated_at') or computed_at,
+            'computed_at': computed_at,
+            'cached_at': computed_at,
+            'cached': False,
+            'scope_country': 'kz_uz',
+        }
+        return payload
 
     @staticmethod
     def _range(start_date: Optional[date], end_date: Optional[date]) -> Tuple[date, date]:
