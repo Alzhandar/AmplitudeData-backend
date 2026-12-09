@@ -14,7 +14,7 @@ from utils.avatariya_client import AvatariyaClient
 
 GROUP_BY_CHOICES = ('day', 'week', 'month')
 COUNTRIES = ('kz', 'uz')
-STORES = (StoreDailyStat.Store.APP_STORE.value,)
+STORES = (StoreDailyStat.Store.APP_STORE.value, StoreDailyStat.Store.GOOGLE_PLAY.value)
 CACHE_SECONDS = 10 * 60
 STAFF_DEVICE_LIMIT = 5
 VISIT_COHORT_CACHE_SECONDS = 60 * 60

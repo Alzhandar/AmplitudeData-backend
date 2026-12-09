@@ -12,6 +12,12 @@ class Command(BaseCommand):
     def add_arguments(self, parser):
         parser.add_argument('--since', help='С какой даты загружать, YYYY-MM-DD (по умолчанию %d дней назад)' % RECENT_DAYS)
         parser.add_argument('--until', help='По какую дату, YYYY-MM-DD (по умолчанию сегодня)')
+        parser.add_argument(
+            '--store',
+            choices=('all', 'app_store', 'google_play'),
+            default='all',
+            help='Какой магазин загружать (по умолчанию оба)',
+        )
 
     @staticmethod
     def _parse(value):
@@ -27,5 +33,9 @@ class Command(BaseCommand):
         if since > until:
             raise CommandError('--since не может быть позже --until')
 
-        result = StoreStatsSyncService().sync_app_store(since, until)
-        self.stdout.write(self.style.SUCCESS(f'App Store за {since}..{until}: {result}'))
+        service = StoreStatsSyncService()
+        steps = {'app_store': ('App Store', service.sync_app_store), 'google_play': ('Google Play', service.sync_google_play)}
+        for store, (title, sync) in steps.items():
+            if options['store'] in ('all', store):
+                result = sync(since, until)
+                self.stdout.write(self.style.SUCCESS(f'{title} за {since}..{until}: {result}'))
