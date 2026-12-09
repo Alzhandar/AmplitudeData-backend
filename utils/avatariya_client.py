@@ -87,13 +87,18 @@ class AvatariyaClient:
         self._raise_for_status(response)
         return response.json()
 
-    def get_visit_cohorts(self, timeout_seconds: int = 300) -> Dict:
-        """Когорты новых гостей по месяцу первого визита и возвраты на второй визит (Казахстан, Узбекистан, все)."""
+    def get_visit_cohorts(self, segment: str = 'new', timeout_seconds: int = 300) -> Dict:
+        """Когорты гостей по месяцу первого визита и возвраты (Казахстан, Узбекистан, все).
+
+        segment='new' — новые гости и их второй визит; segment='bonus' — гости, которые тратят бонусы,
+        и их повторная трата; segment='coupon' — гости, которые используют купоны, и повторное использование купона.
+        """
         if not self.bearer_token:
             raise ValueError('AVATARIYA_BEARER_TOKEN must be set')
 
         response = requests.get(
             f'{self.base_url}/analytics/visit-cohorts/',
+            params={'segment': segment},
             headers=self._headers(),
             timeout=max(self.timeout_seconds, timeout_seconds),
         )

@@ -22,7 +22,7 @@ from .serializers import (
     MobileRegistrationsStatsResponseSerializer,
 )
 from .services.app_events_service import DEFAULT_LIMIT, MAX_LIMIT, AppEventsService
-from .services.app_metrics_service import GROUP_BY_CHOICES, AppMetricsService
+from .services.app_metrics_service import GROUP_BY_CHOICES, VISIT_COHORT_SEGMENTS, AppMetricsService
 from .services.employee_access_service import EmployeeAccessService
 from .services.location_presence_service import LocationPresenceAnalyticsService
 from .services.mobile_registrations_stats_service import MobileRegistrationsStatsService, MobileRegistrationsUpstreamError
@@ -400,10 +400,13 @@ class AppMetricsViewSet(viewsets.ViewSet):
     @action(detail=False, methods=['get'], url_path='visit-cohorts')
     def visit_cohorts(self, request):
         refresh = (request.query_params.get('refresh') or '0').strip().lower() in {'1', 'true', 'yes'}
+        segment = (request.query_params.get('segment') or 'new').strip().lower()
+        if segment not in VISIT_COHORT_SEGMENTS:
+            raise ValidationError({'segment': f'Allowed values: {", ".join(VISIT_COHORT_SEGMENTS)}'})
         try:
-            return Response(AppMetricsService().visit_cohorts(refresh=refresh))
+            return Response(AppMetricsService().visit_cohorts(refresh=refresh, segment=segment))
         except Exception as exc:
-            logger.exception('App metrics visit cohorts upstream failure')
+            logger.exception('App metrics visit cohorts upstream failure', extra={'segment': segment})
             raise AppMetricsGatewayUnavailable(str(exc)) from exc
 
     @action(detail=False, methods=['get'], url_path='events')

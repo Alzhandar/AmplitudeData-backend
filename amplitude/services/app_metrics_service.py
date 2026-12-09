@@ -19,6 +19,7 @@ CACHE_SECONDS = 10 * 60
 STAFF_DEVICE_LIMIT = 5
 VISIT_COHORT_CACHE_SECONDS = 60 * 60
 VISIT_COHORT_SCOPES = ('kz', 'uz', 'all')
+VISIT_COHORT_SEGMENTS = ('new', 'bonus', 'coupon')
 COUPON_ROW_METRICS = ('issued', 'used')
 COUPON_SALE_METRICS = ('issued', 'used', 'used_from_issued', 'active', 'expired', 'used_undated')
 UUID_PATTERN = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', re.IGNORECASE)
@@ -111,20 +112,25 @@ class AppMetricsService:
     ) -> Dict[str, Any]:
         return self._cached('store_stats', group_by, refresh, start_date, end_date, self._build_store_stats)
 
-    def visit_cohorts(self, refresh: bool = False) -> Dict[str, Any]:
-        """New guests by the month of their first visit and how fast they came back (cumulative and by interval).
+    def visit_cohorts(self, refresh: bool = False, segment: str = 'new') -> Dict[str, Any]:
+        """Guests by the month of their first visit and how fast they came back (cumulative and by interval).
 
+        segment 'new' is new guests and their second visit; segment 'bonus' is guests who spend bonuses
+        (the first visit with a bonus write-off starts the cohort, the next one is the return); segment 'coupon'
+        is guests who use coupons (the first visit with a used coupon starts the cohort, the next one is the return).
         The cohorts start in January 2026 and do not depend on the page period. Counting visits of the whole
-        history takes a while, so the result is kept for an hour.
+        history takes a while, so each result is kept for an hour.
         """
-        key = 'app_metrics:visit_cohorts'
+        if segment not in VISIT_COHORT_SEGMENTS:
+            raise ValueError(f'segment must be one of {VISIT_COHORT_SEGMENTS}')
+        key = 'app_metrics:visit_cohorts' if segment == 'new' else f'app_metrics:visit_cohorts:{segment}'
         if not refresh:
             cached = cache.get(key)
             if cached is not None:
                 result = dict(cached)
                 result['cached'] = True
                 return result
-        payload = self._build_visit_cohorts()
+        payload = self._build_visit_cohorts(segment)
         cache.set(key, payload, VISIT_COHORT_CACHE_SECONDS)
         return payload
 
@@ -145,13 +151,17 @@ class AppMetricsService:
             'intervals': {key: int(intervals.get(key) or 0) for key in bucket_keys},
         }
 
-    def _build_visit_cohorts(self) -> Dict[str, Any]:
-        upstream = self.avatariya_client.get_visit_cohorts()
+    def _build_visit_cohorts(self, segment: str) -> Dict[str, Any]:
+        upstream = self.avatariya_client.get_visit_cohorts(segment)
+        # An older BigData ignores the segment and answers with the new-guest table: never show it as another one.
+        if (upstream.get('segment') or 'new') != segment:
+            raise ValueError(f'BigData does not serve the "{segment}" visit cohorts yet')
         days = [int(day) for day in upstream.get('cumulative_days') or []]
         buckets = [{'key': item['key'], 'label': item.get('label') or item['key']} for item in upstream.get('buckets') or []]
         bucket_keys = [item['key'] for item in buckets] + ['not_returned']
         computed_at = timezone.localtime(timezone.now()).isoformat()
         payload = {
+            'segment': segment,
             'start_date': upstream.get('start_date'),
             'cumulative_days': days,
             'buckets': buckets,
