@@ -8,6 +8,7 @@ from amplitude.models import AmplitudeSyncSchedule, DailyDeviceActivity
 from amplitude.services.bigdata_visit_service import BigDataVisitSyncService
 from amplitude.services.mobile_registration_sync_service import MobileRegistrationSyncService
 from amplitude.services.phone_activity_sync_service import PhoneActivitySyncService
+from amplitude.services.store_stats_sync_service import StoreStatsSyncService
 from amplitude.services.sync_service import AmplitudeSyncService
 
 logger = logging.getLogger(__name__)
@@ -64,3 +65,14 @@ def sync_mobile_registrations(self):
 def sync_phone_activity(self):
     logger.info('sync_phone_activity_started')
     return PhoneActivitySyncService().sync_recent()
+
+
+@shared_task(bind=True, autoretry_for=(Exception,), retry_backoff=True, retry_kwargs={'max_retries': 3})
+def sync_store_stats(self):
+    logger.info('sync_store_stats_started')
+    result = StoreStatsSyncService().sync_recent()
+    failed = {store: item['errors'] for store, item in result.items() if item.get('status') == 'error'}
+    if failed:
+        # Raising makes Celery retry and leaves the failure in the worker log.
+        raise RuntimeError(f'store stats sync failed: {failed}')
+    return result

@@ -29,6 +29,9 @@ staticfiles/
 .env.*
 !.env.example
 
+# API keys (App Store Connect .p8 etc.)
+secrets/
+
 # Celery
 celerybeat-schedule
 celerybeat.pid

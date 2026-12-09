@@ -233,3 +233,35 @@ class PhoneActivityCursor(models.Model):
     class Meta:
         verbose_name = 'Курсор загрузки активности'
         verbose_name_plural = 'Курсор загрузки активности'
+
+
+class StoreDailyStat(models.Model):
+    """Downloads and deletions of the mobile app in an app store for one day, copied from the store's reports.
+
+    A field stays empty (None) until the store has published that figure for the day; zero means "reported as zero".
+    """
+
+    class Store(models.TextChoices):
+        APP_STORE = 'app_store', 'App Store'
+        GOOGLE_PLAY = 'google_play', 'Google Play'
+
+    store = models.CharField(max_length=16, choices=Store.choices, verbose_name='Магазин')
+    date = models.DateField(verbose_name='Дата')
+    downloads = models.IntegerField(null=True, blank=True, verbose_name='Первые скачивания')
+    redownloads = models.IntegerField(null=True, blank=True, verbose_name='Повторные скачивания')
+    deletions = models.IntegerField(null=True, blank=True, verbose_name='Удаления')
+    updated_at = models.DateTimeField(auto_now=True, verbose_name='Обновлено')
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=('store', 'date'), name='uniq_store_daily_stat'),
+        ]
+        indexes = [
+            models.Index(fields=('date',), name='idx_store_daily_stat_date'),
+        ]
+        ordering = ('-date', 'store')
+        verbose_name = 'Скачивания и удаления за день'
+        verbose_name_plural = 'Скачивания и удаления по дням'
+
+    def __str__(self) -> str:
+        return f'{self.store} | {self.date} | {self.downloads} / {self.redownloads} / {self.deletions}'

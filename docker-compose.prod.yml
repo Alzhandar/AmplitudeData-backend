@@ -18,6 +18,8 @@ services:
     command: sh /app/entrypoint.sh celery
     env_file:
       - .env
+    volumes:
+      - ./secrets:/run/secrets:ro
     restart: unless-stopped
     depends_on:
       - db

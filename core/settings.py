@@ -202,6 +202,10 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'amplitude.tasks.sync_phone_activity',
         'schedule': timedelta(minutes=30),
     },
+    'sync-store-stats': {
+        'task': 'amplitude.tasks.sync_store_stats',
+        'schedule': crontab(minute=20, hour='*/3'),
+    },
     'collect-kid-birthdays-at-1am': {
         'task': 'notifications.tasks.collect_kid_birthdays_task',
         'schedule': crontab(minute='*'),
@@ -221,6 +225,13 @@ AMPLITUDE_MOBILE_EVENT_TYPES = [
     for event_type in os.getenv('AMPLITUDE_MOBILE_EVENT_TYPES', '').split(',')
     if event_type.strip()
 ]
+
+APP_STORE_CONNECT_ISSUER_ID = os.getenv('APP_STORE_CONNECT_ISSUER_ID', '')
+APP_STORE_CONNECT_KEY_ID = os.getenv('APP_STORE_CONNECT_KEY_ID', '')
+APP_STORE_CONNECT_PRIVATE_KEY_PATH = os.getenv('APP_STORE_CONNECT_PRIVATE_KEY_PATH', '')
+APP_STORE_CONNECT_VENDOR_NUMBER = os.getenv('APP_STORE_CONNECT_VENDOR_NUMBER', '')
+APP_STORE_CONNECT_APP_ID = os.getenv('APP_STORE_CONNECT_APP_ID', '')
+APP_STORE_CONNECT_TIMEOUT_SECONDS = int(os.getenv('APP_STORE_CONNECT_TIMEOUT_SECONDS', '60'))
 
 AVATARIYA_BASE_URL = os.getenv('AVATARIYA_BASE_URL', 'http://188.94.158.71/api/v1')
 AVATARIYA_BEARER_TOKEN = os.getenv('AVATARIYA_BEARER_TOKEN', '')

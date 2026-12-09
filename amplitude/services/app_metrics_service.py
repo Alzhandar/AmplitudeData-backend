@@ -5,15 +5,16 @@ from datetime import date, timedelta
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from django.core.cache import cache
-from django.db.models import Max
+from django.db.models import Max, Min, Q
 from django.utils import timezone
 
-from amplitude.models import MobileRegistration, PhoneActivity, PhoneActivityCursor
+from amplitude.models import MobileRegistration, PhoneActivity, PhoneActivityCursor, StoreDailyStat
 from amplitude.services.mobile_registration_sync_service import REPORT_START_DATE
 from utils.avatariya_client import AvatariyaClient
 
 GROUP_BY_CHOICES = ('day', 'week', 'month')
 COUNTRIES = ('kz', 'uz')
+STORES = (StoreDailyStat.Store.APP_STORE.value,)
 CACHE_SECONDS = 10 * 60
 STAFF_DEVICE_LIMIT = 5
 VISIT_COHORT_CACHE_SECONDS = 60 * 60
@@ -66,6 +67,24 @@ class _RegistrationCell:
         }
 
 
+class _StoreCell:
+    """Sums of the store figures of one period; a figure stays None while no day of the period has it."""
+
+    __slots__ = ('downloads', 'redownloads', 'deletions')
+
+    def __init__(self) -> None:
+        self.downloads = self.redownloads = self.deletions = None
+
+    def add(self, stat: StoreDailyStat) -> None:
+        for name in self.__slots__:
+            value = getattr(stat, name)
+            if value is not None:
+                setattr(self, name, (getattr(self, name) or 0) + value)
+
+    def as_dict(self) -> Dict[str, Optional[int]]:
+        return {name: getattr(self, name) for name in self.__slots__}
+
+
 class AppMetricsService:
     """Mobile app metrics for the analytics page: registrations and ticket sales per day, week or month."""
 
@@ -86,6 +105,11 @@ class AppMetricsService:
         self, group_by: str, refresh: bool = False, start_date: Optional[date] = None, end_date: Optional[date] = None
     ) -> Dict[str, Any]:
         return self._cached('coupons', group_by, refresh, start_date, end_date, self._build_coupons)
+
+    def store_stats(
+        self, group_by: str, refresh: bool = False, start_date: Optional[date] = None, end_date: Optional[date] = None
+    ) -> Dict[str, Any]:
+        return self._cached('store_stats', group_by, refresh, start_date, end_date, self._build_store_stats)
 
     def visit_cohorts(self, refresh: bool = False) -> Dict[str, Any]:
         """New guests by the month of their first visit and how fast they came back (cumulative and by interval).
@@ -250,6 +274,44 @@ class AppMetricsService:
         if cursor is None:
             return None
         return timezone.localtime(cursor.synced_through - timedelta(hours=1)).date().isoformat()
+
+    def _build_store_stats(self, group_by: str, start: date, end: date) -> Dict[str, Any]:
+        today = timezone.localdate()
+        cells: Dict[Tuple[date, str], _StoreCell] = defaultdict(_StoreCell)
+        totals: Dict[str, _StoreCell] = {store: _StoreCell() for store in STORES}
+        if start <= end:
+            for stat in StoreDailyStat.objects.filter(store__in=STORES, date__gte=start, date__lte=end):
+                cells[(period_start(stat.date, group_by), stat.store)].add(stat)
+                totals[stat.store].add(stat)
+
+        rows = []
+        if start <= end:
+            for period, period_finish in iter_periods(group_by, start, end):
+                row = self._period_row(period, period_finish, start, end, today)
+                for store in STORES:
+                    row[store] = cells.get((period, store), _StoreCell()).as_dict()
+                rows.append(row)
+
+        coverage = {}
+        for store in STORES:
+            found = StoreDailyStat.objects.filter(store=store).aggregate(
+                downloads_from=Min('date', filter=Q(downloads__isnull=False)),
+                downloads_through=Max('date', filter=Q(downloads__isnull=False)),
+                deletions_from=Min('date', filter=Q(deletions__isnull=False)),
+                deletions_through=Max('date', filter=Q(deletions__isnull=False)),
+            )
+            coverage[store] = {key: value.isoformat() if value else None for key, value in found.items()}
+        synced = StoreDailyStat.objects.filter(store__in=STORES).aggregate(m=Max('updated_at'))['m']
+
+        return {
+            'group_by': group_by,
+            'start_date': start.isoformat(),
+            'end_date': end.isoformat(),
+            'rows': rows,
+            'totals': {store: totals[store].as_dict() for store in STORES},
+            'coverage': coverage,
+            'stores_synced_at': timezone.localtime(synced).isoformat() if synced else None,
+        }
 
     def _build_tickets(self, group_by: str, start: date, end: date) -> Dict[str, Any]:
         today = timezone.localdate()
