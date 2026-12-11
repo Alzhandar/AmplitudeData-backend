@@ -17,9 +17,13 @@ TOKEN_REFRESH_MARGIN_SECONDS = 60
 RETRY_STATUSES = {429, 500, 502, 503, 504}
 MAX_ATTEMPTS = 3
 
-# Product type identifiers of the Sales and Trends report.
+# Product type identifiers of the Sales and Trends report. Its «redownload» types (3, 3F, 3T) also hold the restores
+# of the app on a new or reset device, which the analytics report and the App Store Connect console count apart from
+# redownloads, so only the first-time types are read from it.
 FIRST_TIME_DOWNLOAD_TYPES = frozenset({'1', '1F', '1T', 'F1'})
-REDOWNLOAD_TYPES = frozenset({'3', '3F', '3T', 'FI1'})
+
+# Access types of an analytics report request that deliver data: the running one, and a one-off copy of the history.
+ANALYTICS_REQUEST_TYPES = ('ONGOING', 'ONE_TIME_SNAPSHOT')
 
 
 class AppStoreConnectError(Exception):
@@ -187,13 +191,15 @@ class AppStoreConnectClient:
 
     # ---- analytics reports ---------------------------------------------
 
-    def ongoing_analytics_request_id(self) -> Optional[str]:
+    def analytics_request_ids(self) -> List[str]:
+        """Analytics report requests of the app that still deliver data: the ongoing one and any history snapshot."""
         data = self._json(f'/v1/apps/{self.app_id}/analyticsReportRequests')
+        ids: List[str] = []
         for item in data.get('data') or []:
             attributes = item.get('attributes') or {}
-            if attributes.get('accessType') == 'ONGOING' and not attributes.get('stoppedDueToInactivity'):
-                return item['id']
-        return None
+            if attributes.get('accessType') in ANALYTICS_REQUEST_TYPES and not attributes.get('stoppedDueToInactivity'):
+                ids.append(item['id'])
+        return ids
 
     def analytics_report_id(self, request_id: str, name: str) -> Optional[str]:
         data = self._json(f'/v1/analyticsReportRequests/{request_id}/reports', {'filter[name]': name})

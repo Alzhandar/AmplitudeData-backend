@@ -248,6 +248,8 @@ class StoreDailyStat(models.Model):
     store = models.CharField(max_length=16, choices=Store.choices, verbose_name='Магазин')
     date = models.DateField(verbose_name='Дата')
     downloads = models.IntegerField(null=True, blank=True, verbose_name='Первые скачивания')
+    # App Store only, from the analytics report «App Downloads»: repeat downloads without restores, as in the console.
+    # Empty means that report has not covered the day (the sales report cannot tell redownloads from restores).
     redownloads = models.IntegerField(null=True, blank=True, verbose_name='Повторные скачивания')
     deletions = models.IntegerField(null=True, blank=True, verbose_name='Удаления')
     updated_at = models.DateTimeField(auto_now=True, verbose_name='Обновлено')

@@ -1,22 +1,22 @@
 import logging
-from collections import defaultdict
 from datetime import date, timedelta
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from django.utils import timezone
 
 from amplitude.models import StoreDailyStat
-from utils.appstore_client import (
-    FIRST_TIME_DOWNLOAD_TYPES,
-    REDOWNLOAD_TYPES,
-    AppStoreConnectClient,
-)
+from utils.appstore_client import FIRST_TIME_DOWNLOAD_TYPES, AppStoreConnectClient
 from utils.google_play_client import GooglePlayError, GooglePlayReportsClient
 
 logger = logging.getLogger(__name__)
 
 RECENT_DAYS = 14
 APP_STORE_DELETION_REPORT = 'App Store Installation and Deletion Standard'
+APP_STORE_DOWNLOADS_REPORT = 'App Downloads Standard'
+# «Download Type» values of the downloads report that the App Store Connect console shows as first-time downloads and
+# redownloads. Restores, updates and auto-updates are other types and are not downloads of the app.
+FIRST_TIME_DOWNLOAD = 'First-time download'
+REDOWNLOAD = 'Redownload'
 # Columns of the Google Play «installs / overview» report that the site shows.
 GOOGLE_PLAY_DOWNLOADS_COLUMN = 'Daily Device Installs'
 GOOGLE_PLAY_DELETIONS_COLUMN = 'Daily User Uninstalls'
@@ -24,7 +24,7 @@ GOOGLE_PLAY_DELETIONS_COLUMN = 'Daily User Uninstalls'
 
 def _to_int(value: Any) -> int:
     try:
-        return int(str(value).strip() or 0)
+        return int(float(str(value).strip() or 0))
     except ValueError:
         return 0
 
@@ -47,9 +47,11 @@ def _months(since: date, until: date) -> Iterable[date]:
 class StoreStatsSyncService:
     """Copies downloads and deletions from the app stores' reports into StoreDailyStat.
 
-    App Store: first-time downloads and redownloads come from the daily sales report, deletions from the
-    analytics report «Installation and Deletion». Deletions are counted only for users who share usage data with
-    Apple, so they are a subset of all deletions.
+    App Store: first-time downloads and redownloads come from the analytics report «App Downloads», deletions from
+    the analytics report «Installation and Deletion»: the same figures as in the App Store Connect console. The sales
+    report is only a stand-in for the first-time downloads of days the analytics reports have not covered, because it
+    cannot tell redownloads from restores. Deletions are counted only for users who share usage data with Apple, so
+    they are a subset of all deletions.
 
     Google Play: both figures come from the monthly «installs» statistics file — devices that installed the app on
     the day, and users who uninstalled it. Google has no separate figure for redownloads.
@@ -78,7 +80,13 @@ class StoreStatsSyncService:
 
         result: Dict[str, Any] = {'status': 'ok'}
         errors: List[str] = []
-        for name, step in (('sales', self._sync_app_store_sales), ('deletions', self._sync_app_store_deletions)):
+        # Analytics first: the sales report then knows which days it must not overwrite.
+        steps = (
+            ('downloads', self._sync_app_store_downloads),
+            ('sales', self._sync_app_store_sales),
+            ('deletions', self._sync_app_store_deletions),
+        )
+        for name, step in steps:
             try:
                 result[name] = step(since, until)
             except Exception as exc:  # one failing report must not block the other
@@ -92,71 +100,119 @@ class StoreStatsSyncService:
 
     def _sync_app_store_sales(self, since: date, until: date) -> Dict[str, int]:
         client = self.app_store_client
-        saved = unpublished = 0
+        saved = unpublished = covered = 0
         for day in _days(since, until):
             rows = client.sales_report(day)
             if rows is None:
                 unpublished += 1
                 continue
-            first_time = redownloads = 0
-            for row in rows:
-                if row.get('Apple Identifier') != client.app_id:
-                    continue
-                units = _to_int(row.get('Units'))
-                kind = row.get('Product Type Identifier', '')
-                if kind in FIRST_TIME_DOWNLOAD_TYPES:
-                    first_time += units
-                elif kind in REDOWNLOAD_TYPES:
-                    redownloads += units
-            StoreDailyStat.objects.update_or_create(
-                store=StoreDailyStat.Store.APP_STORE,
-                date=day,
-                defaults={'downloads': first_time, 'redownloads': redownloads},
+            first_time = sum(
+                _to_int(row.get('Units'))
+                for row in rows
+                if row.get('Apple Identifier') == client.app_id and row.get('Product Type Identifier') in FIRST_TIME_DOWNLOAD_TYPES
             )
+            stat, _ = StoreDailyStat.objects.get_or_create(store=StoreDailyStat.Store.APP_STORE, date=day)
+            if stat.redownloads is not None:
+                # The analytics report has this day (it always saves redownloads, zero included): its figure stays.
+                covered += 1
+                continue
+            stat.downloads = first_time
+            stat.save(update_fields=['downloads', 'updated_at'])
             saved += 1
-        return {'days_saved': saved, 'days_unpublished': unpublished}
+        return {'days_saved': saved, 'days_unpublished': unpublished, 'days_left_to_analytics': covered}
 
-    def _sync_app_store_deletions(self, since: date, until: date) -> Dict[str, Any]:
-        """Each daily analytics instance also repeats the previous few days with late corrections.
+    def _analytics_days(
+        self,
+        report_name: str,
+        since: date,
+        new_figures: Callable[[], Dict[str, int]],
+        add_row: Callable[[Dict[str, int], Dict[str, str]], None],
+    ) -> Tuple[Optional[Dict[str, Any]], Dict[date, Dict[str, int]], int]:
+        """Figures per day of an analytics report: (problem or None, {day: figures}, instances read).
 
-        The newest instance that mentions a day holds its latest figure, so instances are read newest first and
-        every day is taken once; adding instances together would count the same deletion several times.
+        Each daily instance also repeats the previous few days with late corrections, and a snapshot of the history
+        holds old days again. The newest instance that mentions a day holds its latest figure, so the instances of
+        every running request are read newest first and each day is taken once; adding instances together would
+        count the same event several times.
         """
         client = self.app_store_client
-        request_id = client.ongoing_analytics_request_id()
-        if request_id is None:
-            return {'status': 'no_analytics_request'}
-        report_id = client.analytics_report_id(request_id, APP_STORE_DELETION_REPORT)
-        if report_id is None:
-            return {'status': 'no_deletion_report'}
+        request_ids = client.analytics_request_ids()
+        if not request_ids:
+            return {'status': 'no_analytics_request'}, {}, 0
 
-        deletions: Dict[date, int] = {}
+        instances: List[Dict[str, Any]] = []
+        for request_id in request_ids:
+            report_id = client.analytics_report_id(request_id, report_name)
+            if report_id is not None:
+                instances.extend(client.daily_instances(report_id))
+        if not instances:
+            return {'status': 'no_report_data', 'report': report_name}, {}, 0
+
+        days: Dict[date, Dict[str, int]] = {}
         instances_read = 0
-        for instance in client.daily_instances(report_id):
+        for instance in sorted(instances, key=lambda item: item['processing_date'], reverse=True):
             if instance['processing_date'] < since:
                 continue
             instances_read += 1
-            per_day: Dict[date, int] = defaultdict(int)
+            per_day: Dict[date, Dict[str, int]] = {}
             for row in client.instance_rows(instance['id']):
                 try:
                     day = date.fromisoformat(row.get('Date', ''))
                 except ValueError:
                     continue
-                if row.get('Event') == 'Delete':
-                    per_day[day] += _to_int(row.get('Counts'))
-                else:
-                    per_day.setdefault(day, 0)
-            for day, count in per_day.items():
-                deletions.setdefault(day, count)
+                add_row(per_day.setdefault(day, new_figures()), row)
+            for day, figures in per_day.items():
+                days.setdefault(day, figures)
+        return None, days, instances_read
 
+    def _sync_app_store_downloads(self, since: date, until: date) -> Dict[str, Any]:
+        """First-time downloads and redownloads as the App Store Connect console shows them (restores are not counted)."""
+        app_id = self.app_store_client.app_id
+
+        def add_row(figures: Dict[str, int], row: Dict[str, str]) -> None:
+            if row.get('App Apple Identifier') not in (None, '', app_id):
+                return
+            kind = row.get('Download Type')
+            if kind == FIRST_TIME_DOWNLOAD:
+                figures['downloads'] += _to_int(row.get('Counts'))
+            elif kind == REDOWNLOAD:
+                figures['redownloads'] += _to_int(row.get('Counts'))
+
+        problem, days, instances_read = self._analytics_days(
+            APP_STORE_DOWNLOADS_REPORT, since, lambda: {'downloads': 0, 'redownloads': 0}, add_row,
+        )
+        if problem is not None:
+            return problem
         saved = 0
-        for day, count in deletions.items():
+        for day, figures in days.items():
             if not since <= day <= until:
                 continue
             StoreDailyStat.objects.update_or_create(
                 store=StoreDailyStat.Store.APP_STORE,
                 date=day,
-                defaults={'deletions': count},
+                defaults={'downloads': figures['downloads'], 'redownloads': figures['redownloads']},
+            )
+            saved += 1
+        return {'status': 'ok', 'instances_read': instances_read, 'days_saved': saved}
+
+    def _sync_app_store_deletions(self, since: date, until: date) -> Dict[str, Any]:
+        def add_row(figures: Dict[str, int], row: Dict[str, str]) -> None:
+            if row.get('Event') == 'Delete':
+                figures['deletions'] += _to_int(row.get('Counts'))
+
+        problem, days, instances_read = self._analytics_days(
+            APP_STORE_DELETION_REPORT, since, lambda: {'deletions': 0}, add_row,
+        )
+        if problem is not None:
+            return problem
+        saved = 0
+        for day, figures in days.items():
+            if not since <= day <= until:
+                continue
+            StoreDailyStat.objects.update_or_create(
+                store=StoreDailyStat.Store.APP_STORE,
+                date=day,
+                defaults={'deletions': figures['deletions']},
             )
             saved += 1
         return {'status': 'ok', 'instances_read': instances_read, 'days_saved': saved}

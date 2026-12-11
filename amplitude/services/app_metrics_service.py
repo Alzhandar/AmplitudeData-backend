@@ -68,17 +68,35 @@ class _RegistrationCell:
         }
 
 
+def _total_downloads(stat: StoreDailyStat) -> Optional[int]:
+    """First-time plus repeat downloads of one day, the way the store's own console adds them up.
+
+    App Store: only for days the analytics report covers (its redownloads are known). Google Play has no repeat
+    figure, so its total is the installs.
+    """
+    if stat.downloads is None:
+        return None
+    if stat.store == StoreDailyStat.Store.GOOGLE_PLAY:
+        return stat.downloads
+    return None if stat.redownloads is None else stat.downloads + stat.redownloads
+
+
 class _StoreCell:
     """Sums of the store figures of one period; a figure stays None while no day of the period has it."""
 
-    __slots__ = ('downloads', 'redownloads', 'deletions')
+    __slots__ = ('downloads', 'redownloads', 'total', 'deletions')
 
     def __init__(self) -> None:
-        self.downloads = self.redownloads = self.deletions = None
+        self.downloads = self.redownloads = self.total = self.deletions = None
 
     def add(self, stat: StoreDailyStat) -> None:
-        for name in self.__slots__:
-            value = getattr(stat, name)
+        figures = {
+            'downloads': stat.downloads,
+            'redownloads': stat.redownloads,
+            'total': _total_downloads(stat),
+            'deletions': stat.deletions,
+        }
+        for name, value in figures.items():
             if value is not None:
                 setattr(self, name, (getattr(self, name) or 0) + value)
 
@@ -305,9 +323,15 @@ class AppMetricsService:
 
         coverage = {}
         for store in STORES:
+            # A day has a total when the store reports the parts of it (see _total_downloads).
+            has_total = Q(downloads__isnull=False)
+            if store == StoreDailyStat.Store.APP_STORE:
+                has_total &= Q(redownloads__isnull=False)
             found = StoreDailyStat.objects.filter(store=store).aggregate(
                 downloads_from=Min('date', filter=Q(downloads__isnull=False)),
                 downloads_through=Max('date', filter=Q(downloads__isnull=False)),
+                total_from=Min('date', filter=has_total),
+                total_through=Max('date', filter=has_total),
                 deletions_from=Min('date', filter=Q(deletions__isnull=False)),
                 deletions_through=Max('date', filter=Q(deletions__isnull=False)),
             )
