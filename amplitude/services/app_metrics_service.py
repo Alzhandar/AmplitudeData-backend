@@ -19,6 +19,8 @@ CACHE_SECONDS = 10 * 60
 STAFF_DEVICE_LIMIT = 5
 VISIT_COHORT_CACHE_SECONDS = 60 * 60
 VISIT_COHORT_SCOPES = ('kz', 'uz', 'all')
+# The money of a cohort cell is in tenge for Kazakhstan and for both countries together and in sums for Uzbekistan.
+VISIT_COHORT_CURRENCY = {'kz': 'KZT', 'uz': 'UZS', 'all': 'KZT'}
 VISIT_COHORT_SEGMENTS = ('new', 'bonus', 'coupon', 'app', 'all_guests', 'bonus_all', 'coupon_all', 'app_all')
 COUPON_ROW_METRICS = ('issued', 'used')
 COUPON_SALE_METRICS = ('issued', 'used', 'used_from_issued', 'active', 'expired', 'used_undated')
@@ -142,6 +144,8 @@ class AppMetricsService:
         app cohorts for all guests, new or not (whoever did it before 2026 is counted by his first such day of 2026).
         The cohorts start in January 2026 and do not depend on the page period. Counting visits of the whole
         history takes a while, so each result is kept for an hour.
+        Every cell also carries `spend`: the money and the bonuses the guests of the cell spent after their first day
+        (None when BigData is older and does not send it); `currency` names the money of each scope.
         """
         if segment not in VISIT_COHORT_SEGMENTS:
             raise ValueError(f'segment must be one of {VISIT_COHORT_SEGMENTS}')
@@ -160,6 +164,29 @@ class AppMetricsService:
     def _count(value: Any) -> Optional[int]:
         return None if value is None else int(value)
 
+    @staticmethod
+    def _spent(value: Any) -> Optional[Dict[str, int]]:
+        if not isinstance(value, dict):
+            return None
+        return {'money': int(value.get('money') or 0), 'bonus': int(value.get('bonus') or 0)}
+
+    @classmethod
+    def _visit_cohort_spend(cls, spend: Any, days: List[int], bucket_keys: List[str]) -> Optional[Dict[str, Any]]:
+        """What the guests of each cell spent. None when BigData is older and does not send it (the page then hides it).
+
+        A cumulative cell that is empty stays empty; an interval cell without a figure is zero.
+        """
+        if not isinstance(spend, dict):
+            return None
+        cumulative = spend.get('cumulative') or {}
+        intervals = spend.get('intervals') or {}
+        return {
+            'cumulative': {str(day): cls._spent(cumulative.get(str(day))) for day in days},
+            'intervals': {
+                key: cls._spent(intervals.get(key)) or {'money': 0, 'bonus': 0} for key in bucket_keys if key != 'not_returned'
+            },
+        }
+
     @classmethod
     def _visit_cohort(cls, item: Dict[str, Any], days: List[int], bucket_keys: List[str]) -> Dict[str, Any]:
         cumulative = item.get('cumulative') or {}
@@ -171,6 +198,7 @@ class AppMetricsService:
             'returned': int(item.get('returned') or 0),
             'cumulative': {str(day): cls._count(cumulative.get(str(day))) for day in days},
             'intervals': {key: int(intervals.get(key) or 0) for key in bucket_keys},
+            'spend': cls._visit_cohort_spend(item.get('spend'), days, bucket_keys),
         }
 
     def _build_visit_cohorts(self, segment: str) -> Dict[str, Any]:
@@ -187,6 +215,7 @@ class AppMetricsService:
             'start_date': upstream.get('start_date'),
             'cumulative_days': days,
             'buckets': buckets,
+            'currency': {scope: (upstream.get('currency') or {}).get(scope) or VISIT_COHORT_CURRENCY[scope] for scope in VISIT_COHORT_SCOPES},
             **{
                 scope: [self._visit_cohort(item, days, bucket_keys) for item in upstream.get(scope) or []]
                 for scope in VISIT_COHORT_SCOPES
