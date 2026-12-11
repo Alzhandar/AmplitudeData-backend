@@ -19,7 +19,7 @@ CACHE_SECONDS = 10 * 60
 STAFF_DEVICE_LIMIT = 5
 VISIT_COHORT_CACHE_SECONDS = 60 * 60
 VISIT_COHORT_SCOPES = ('kz', 'uz', 'all')
-VISIT_COHORT_SEGMENTS = ('new', 'bonus', 'coupon', 'app')
+VISIT_COHORT_SEGMENTS = ('new', 'bonus', 'coupon', 'app', 'all_guests')
 COUPON_ROW_METRICS = ('issued', 'used')
 COUPON_SALE_METRICS = ('issued', 'used', 'used_from_issued', 'active', 'expired', 'used_undated')
 UUID_PATTERN = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', re.IGNORECASE)
@@ -136,7 +136,9 @@ class AppMetricsService:
         segment 'new' is new guests and their second visit; segment 'bonus' is guests who spend bonuses
         (the first visit with a bonus write-off starts the cohort, the next one is the return); segment 'coupon'
         is guests who were issued a coupon (the first issue starts the cohort, the next day in the park is the return);
-        segment 'app' is guests who come through the mobile app (the app flag and bonuses credited that day).
+        segment 'app' is guests who come through the mobile app (the app flag and bonuses credited that day);
+        segment 'all_guests' is every guest with a visit, new or not (the month of his first visit since January 2026,
+        the next visit day is the return).
         The cohorts start in January 2026 and do not depend on the page period. Counting visits of the whole
         history takes a while, so each result is kept for an hour.
         """
