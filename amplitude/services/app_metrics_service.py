@@ -117,7 +117,7 @@ class AppMetricsService:
 
         segment 'new' is new guests and their second visit; segment 'bonus' is guests who spend bonuses
         (the first visit with a bonus write-off starts the cohort, the next one is the return); segment 'coupon'
-        is guests who use coupons (the first visit with a used coupon starts the cohort, the next one is the return);
+        is guests who were issued a coupon (the first issue starts the cohort, the next day in the park is the return);
         segment 'app' is guests who come through the mobile app (the app flag and bonuses credited that day).
         The cohorts start in January 2026 and do not depend on the page period. Counting visits of the whole
         history takes a while, so each result is kept for an hour.
