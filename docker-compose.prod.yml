@@ -35,6 +35,18 @@ services:
       - db
       - redis
 
+  mcp:
+    build: .
+    command: sh /app/entrypoint.sh python -m analytics_mcp
+    env_file:
+      - .env
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8002:8002"
+    depends_on:
+      - db
+      - redis
+
   db:
     image: postgres:14
     env_file:

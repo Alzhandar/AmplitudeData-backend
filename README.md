@@ -99,6 +99,19 @@ Returns aggregated records for the current day:
 - list of visit times (`visit_times`)
 - `first_seen`, `last_seen`, `visits_count`
 
+## Analytics MCP (AI assistants)
+
+`python -m analytics_mcp` (compose service `mcp`, port 8002) lets an AI assistant read the figures of the analytics
+page: registrations, tickets, coupons, store downloads and deletions, visit cohorts, app events. Read only,
+aggregates only, no guest data. It calls the same services as the page, so the numbers are the same.
+
+- Access is a secret link per person: `https://<api host>/<key>/mcp`, keys come from `MCP_ACCESS_KEYS`
+  (`name:key,name:key`); any other address answers 404. Removing a pair and restarting `mcp` switches that person off.
+- nginx must pass `/<key>/mcp` to `127.0.0.1:8002` with `proxy_buffering off` and no access log
+  (the key is part of the address).
+- `GET /health` answers `ok` on the container's port, for a local check only.
+- Tools: `get_registrations`, `get_tickets`, `get_coupons`, `get_store_stats`, `get_visit_cohorts`, `get_app_events`.
+
 ## Frontend (Next.js)
 
 - See frontend integration documentation: `docs/FRONTEND_NEXTJS.md`
