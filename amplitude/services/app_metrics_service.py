@@ -24,7 +24,9 @@ VISIT_COHORT_CACHE_SECONDS = 60 * 60
 VISIT_COHORT_SCOPES = ('kz', 'uz', 'all')
 # The money of a cohort cell is in tenge for Kazakhstan and for both countries together and in sums for Uzbekistan.
 VISIT_COHORT_CURRENCY = {'kz': 'KZT', 'uz': 'UZS', 'all': 'KZT'}
-VISIT_COHORT_SEGMENTS = ('new', 'bonus', 'coupon', 'app', 'all_guests', 'bonus_all', 'coupon_all', 'app_all')
+VISIT_COHORT_SEGMENTS = (
+    'new', 'bonus', 'coupon', 'app', 'all_guests', 'bonus_all', 'coupon_all', 'app_all', 'coupon_used', 'coupon_used_all',
+)
 COUPON_ROW_METRICS = ('issued', 'used')
 COUPON_SALE_METRICS = ('issued', 'used', 'used_from_issued', 'active', 'expired', 'used_undated')
 UUID_PATTERN = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', re.IGNORECASE)
@@ -150,10 +152,12 @@ class AppMetricsService:
         segment 'new' is new guests and their second visit; segment 'bonus' is guests who spend bonuses
         (the first visit with a bonus write-off starts the cohort, the next one is the return); segment 'coupon'
         is guests who were issued a coupon (the first issue starts the cohort, the next day in the park is the return);
+        segment 'coupon_used' is the same guests, but the return is the first use of a coupon (the day of the issue counts);
         segment 'app' is guests who come through the mobile app (the app flag and bonuses credited that day);
         segment 'all_guests' is every guest with a visit, new or not (the month of his first visit since January 2026,
-        the next visit day is the return); segments 'bonus_all', 'coupon_all' and 'app_all' are the bonus, coupon and
-        app cohorts for all guests, new or not (whoever did it before 2026 is counted by his first such day of 2026).
+        the next visit day is the return); segments 'bonus_all', 'coupon_all', 'coupon_used_all' and 'app_all' are
+        the bonus, coupon, coupon-use and app cohorts for all guests, new or not (whoever did it before 2026 is counted
+        by his first such day of 2026).
         The cohorts start in January 2026 and do not depend on the page period. Counting visits of the whole
         history takes a while, so each result is kept for an hour.
         Every cell also carries `spend`: the money and the bonuses the guests of the cell spent after their first day
