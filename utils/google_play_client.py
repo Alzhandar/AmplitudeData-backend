@@ -174,13 +174,15 @@ class GooglePlayReportsClient:
     def installs_report_name(self, month: date, dimension: str = 'overview') -> str:
         return f'stats/installs/installs_{self.package_name}_{month:%Y%m}_{dimension}.csv'
 
-    def installs_rows(self, month: date) -> Optional[List[Dict[str, str]]]:
-        """Daily rows of the month's «installs / overview» report, or None when Google has no file for that month.
+    def installs_rows(self, month: date, dimension: str = 'overview') -> Optional[List[Dict[str, str]]]:
+        """Daily rows of the month's «installs» report (`overview`, or `country` for a row per day and country).
+
+        None when Google has no file for that month.
 
         A file for a month appears in the first days of it and is extended every day, so the current month is
         normally there but a month before the app launched is not.
         """
-        url = f'{STORAGE_API}/b/{self.bucket}/o/{quote(self.installs_report_name(month), safe="")}'
+        url = f'{STORAGE_API}/b/{self.bucket}/o/{quote(self.installs_report_name(month, dimension), safe="")}'
         response = self._get(url, {'alt': 'media'})
         if response.status_code == 404:
             return None

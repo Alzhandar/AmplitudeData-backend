@@ -239,13 +239,22 @@ class StoreDailyStat(models.Model):
     """Downloads and deletions of the mobile app in an app store for one day, copied from the store's reports.
 
     A field stays empty (None) until the store has published that figure for the day; zero means "reported as zero".
+    Every store and day has a row for all countries (the figures of the store's own console) and one row each for
+    Kazakhstan and Uzbekistan, the country of the store the app was downloaded from. Other countries are only in the
+    all-countries row, so the two countries together are a little less than all.
     """
 
     class Store(models.TextChoices):
         APP_STORE = 'app_store', 'App Store'
         GOOGLE_PLAY = 'google_play', 'Google Play'
 
+    class Country(models.TextChoices):
+        ALL = 'all', 'Все страны'
+        KZ = 'kz', 'Казахстан'
+        UZ = 'uz', 'Узбекистан'
+
     store = models.CharField(max_length=16, choices=Store.choices, verbose_name='Магазин')
+    country = models.CharField(max_length=8, choices=Country.choices, default=Country.ALL, verbose_name='Страна магазина')
     date = models.DateField(verbose_name='Дата')
     downloads = models.IntegerField(null=True, blank=True, verbose_name='Первые скачивания')
     # App Store only, from the analytics report «App Downloads»: repeat downloads without restores, as in the console.
@@ -256,7 +265,7 @@ class StoreDailyStat(models.Model):
 
     class Meta:
         constraints = [
-            models.UniqueConstraint(fields=('store', 'date'), name='uniq_store_daily_stat'),
+            models.UniqueConstraint(fields=('store', 'date', 'country'), name='uniq_store_daily_stat'),
         ]
         indexes = [
             models.Index(fields=('date',), name='idx_store_daily_stat_date'),
@@ -266,4 +275,4 @@ class StoreDailyStat(models.Model):
         verbose_name_plural = 'Скачивания и удаления по дням'
 
     def __str__(self) -> str:
-        return f'{self.store} | {self.date} | {self.downloads} / {self.redownloads} / {self.deletions}'
+        return f'{self.store} | {self.country} | {self.date} | {self.downloads} / {self.redownloads} / {self.deletions}'

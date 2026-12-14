@@ -2,6 +2,7 @@ import calendar
 import re
 from collections import Counter, defaultdict
 from datetime import date, timedelta
+from functools import partial
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from django.core.cache import cache
@@ -15,6 +16,8 @@ from utils.avatariya_client import AvatariyaClient
 GROUP_BY_CHOICES = ('day', 'week', 'month')
 COUNTRIES = ('kz', 'uz')
 STORES = (StoreDailyStat.Store.APP_STORE.value, StoreDailyStat.Store.GOOGLE_PLAY.value)
+# Country of the store the app was downloaded from; «all» is every country, the store consoles' own figures.
+STORE_COUNTRIES = tuple(StoreDailyStat.Country.values)
 CACHE_SECONDS = 10 * 60
 STAFF_DEVICE_LIMIT = 5
 VISIT_COHORT_CACHE_SECONDS = 60 * 60
@@ -128,9 +131,18 @@ class AppMetricsService:
         return self._cached('coupons', group_by, refresh, start_date, end_date, self._build_coupons)
 
     def store_stats(
-        self, group_by: str, refresh: bool = False, start_date: Optional[date] = None, end_date: Optional[date] = None
+        self,
+        group_by: str,
+        refresh: bool = False,
+        start_date: Optional[date] = None,
+        end_date: Optional[date] = None,
+        country: str = StoreDailyStat.Country.ALL.value,
     ) -> Dict[str, Any]:
-        return self._cached('store_stats', group_by, refresh, start_date, end_date, self._build_store_stats)
+        if country not in STORE_COUNTRIES:
+            raise ValueError(f'country must be one of {STORE_COUNTRIES}')
+        return self._cached(
+            f'store_stats:{country}', group_by, refresh, start_date, end_date, partial(self._build_store_stats, country=country),
+        )
 
     def visit_cohorts(self, refresh: bool = False, segment: str = 'new') -> Dict[str, Any]:
         """Guests by the month of their first visit and how fast they came back (cumulative and by interval).
@@ -336,12 +348,15 @@ class AppMetricsService:
             return None
         return timezone.localtime(cursor.synced_through - timedelta(hours=1)).date().isoformat()
 
-    def _build_store_stats(self, group_by: str, start: date, end: date) -> Dict[str, Any]:
+    def _build_store_stats(
+        self, group_by: str, start: date, end: date, country: str = StoreDailyStat.Country.ALL.value,
+    ) -> Dict[str, Any]:
         today = timezone.localdate()
+        stats = StoreDailyStat.objects.filter(country=country)
         cells: Dict[Tuple[date, str], _StoreCell] = defaultdict(_StoreCell)
         totals: Dict[str, _StoreCell] = {store: _StoreCell() for store in STORES}
         if start <= end:
-            for stat in StoreDailyStat.objects.filter(store__in=STORES, date__gte=start, date__lte=end):
+            for stat in stats.filter(store__in=STORES, date__gte=start, date__lte=end):
                 cells[(period_start(stat.date, group_by), stat.store)].add(stat)
                 totals[stat.store].add(stat)
 
@@ -359,7 +374,7 @@ class AppMetricsService:
             has_total = Q(downloads__isnull=False)
             if store == StoreDailyStat.Store.APP_STORE:
                 has_total &= Q(redownloads__isnull=False)
-            found = StoreDailyStat.objects.filter(store=store).aggregate(
+            found = stats.filter(store=store).aggregate(
                 downloads_from=Min('date', filter=Q(downloads__isnull=False)),
                 downloads_through=Max('date', filter=Q(downloads__isnull=False)),
                 total_from=Min('date', filter=has_total),
@@ -368,10 +383,11 @@ class AppMetricsService:
                 deletions_through=Max('date', filter=Q(deletions__isnull=False)),
             )
             coverage[store] = {key: value.isoformat() if value else None for key, value in found.items()}
-        synced = StoreDailyStat.objects.filter(store__in=STORES).aggregate(m=Max('updated_at'))['m']
+        synced = stats.filter(store__in=STORES).aggregate(m=Max('updated_at'))['m']
 
         return {
             'group_by': group_by,
+            'country': country,
             'start_date': start.isoformat(),
             'end_date': end.isoformat(),
             'rows': rows,

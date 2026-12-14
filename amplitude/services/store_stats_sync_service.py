@@ -20,6 +20,10 @@ REDOWNLOAD = 'Redownload'
 # Columns of the Google Play «installs / overview» report that the site shows.
 GOOGLE_PLAY_DOWNLOADS_COLUMN = 'Daily Device Installs'
 GOOGLE_PLAY_DELETIONS_COLUMN = 'Daily User Uninstalls'
+# The store's country code (Apple «Territory», Google «Country») → the country row the figures also go to. Every day
+# also has an all-countries row that holds the store's own total, other countries included.
+COUNTRY_OF_STORE_CODE = {'KZ': StoreDailyStat.Country.KZ.value, 'UZ': StoreDailyStat.Country.UZ.value}
+ALL_COUNTRIES = StoreDailyStat.Country.ALL.value
 
 
 def _to_int(value: Any) -> int:
@@ -55,6 +59,11 @@ class StoreStatsSyncService:
 
     Google Play: both figures come from the monthly «installs» statistics file — devices that installed the app on
     the day, and users who uninstalled it. Google has no separate figure for redownloads.
+
+    Countries: each day is saved once for all countries (the store's own total) and once each for Kazakhstan and
+    Uzbekistan — Apple's «Territory» and Google's per-country file are the country of the store, not of the guest.
+    A country with no figures on a day gets a zero, the store reported nothing there. Other countries stay only in
+    the total. The sales report has no country split in use: it only stands in for the total.
     """
 
     def __init__(
@@ -111,7 +120,9 @@ class StoreStatsSyncService:
                 for row in rows
                 if row.get('Apple Identifier') == client.app_id and row.get('Product Type Identifier') in FIRST_TIME_DOWNLOAD_TYPES
             )
-            stat, _ = StoreDailyStat.objects.get_or_create(store=StoreDailyStat.Store.APP_STORE, date=day)
+            stat, _ = StoreDailyStat.objects.get_or_create(
+                store=StoreDailyStat.Store.APP_STORE, date=day, country=ALL_COUNTRIES,
+            )
             if stat.redownloads is not None:
                 # The analytics report has this day (it always saves redownloads, zero included): its figure stays.
                 covered += 1
@@ -127,8 +138,11 @@ class StoreStatsSyncService:
         since: date,
         new_figures: Callable[[], Dict[str, int]],
         add_row: Callable[[Dict[str, int], Dict[str, str]], None],
-    ) -> Tuple[Optional[Dict[str, Any]], Dict[date, Dict[str, int]], int]:
-        """Figures per day of an analytics report: (problem or None, {day: figures}, instances read).
+    ) -> Tuple[Optional[Dict[str, Any]], Dict[date, Dict[str, Dict[str, int]]], int]:
+        """Figures per day of an analytics report: (problem or None, {day: {country: figures}}, instances read).
+
+        The countries are ALL_COUNTRIES (every row of the day) and each country of COUNTRY_OF_STORE_CODE (the rows of
+        that «Territory» only); all of them exist for every day of the instance, empty ones as zeros.
 
         Each daily instance also repeats the previous few days with late corrections, and a snapshot of the history
         holds old days again. The newest instance that mentions a day holds its latest figure, so the instances of
@@ -148,19 +162,23 @@ class StoreStatsSyncService:
         if not instances:
             return {'status': 'no_report_data', 'report': report_name}, {}, 0
 
-        days: Dict[date, Dict[str, int]] = {}
+        days: Dict[date, Dict[str, Dict[str, int]]] = {}
         instances_read = 0
         for instance in sorted(instances, key=lambda item: item['processing_date'], reverse=True):
             if instance['processing_date'] < since:
                 continue
             instances_read += 1
-            per_day: Dict[date, Dict[str, int]] = {}
+            per_day: Dict[date, Dict[str, Dict[str, int]]] = {}
             for row in client.instance_rows(instance['id']):
                 try:
                     day = date.fromisoformat(row.get('Date', ''))
                 except ValueError:
                     continue
-                add_row(per_day.setdefault(day, new_figures()), row)
+                by_country = per_day.setdefault(day, {code: new_figures() for code in (ALL_COUNTRIES, *COUNTRY_OF_STORE_CODE.values())})
+                add_row(by_country[ALL_COUNTRIES], row)
+                country = COUNTRY_OF_STORE_CODE.get((row.get('Territory') or '').strip().upper())
+                if country:
+                    add_row(by_country[country], row)
             for day, figures in per_day.items():
                 days.setdefault(day, figures)
         return None, days, instances_read
@@ -184,14 +202,16 @@ class StoreStatsSyncService:
         if problem is not None:
             return problem
         saved = 0
-        for day, figures in days.items():
+        for day, by_country in days.items():
             if not since <= day <= until:
                 continue
-            StoreDailyStat.objects.update_or_create(
-                store=StoreDailyStat.Store.APP_STORE,
-                date=day,
-                defaults={'downloads': figures['downloads'], 'redownloads': figures['redownloads']},
-            )
+            for country, figures in by_country.items():
+                StoreDailyStat.objects.update_or_create(
+                    store=StoreDailyStat.Store.APP_STORE,
+                    date=day,
+                    country=country,
+                    defaults={'downloads': figures['downloads'], 'redownloads': figures['redownloads']},
+                )
             saved += 1
         return {'status': 'ok', 'instances_read': instances_read, 'days_saved': saved}
 
@@ -206,14 +226,16 @@ class StoreStatsSyncService:
         if problem is not None:
             return problem
         saved = 0
-        for day, figures in days.items():
+        for day, by_country in days.items():
             if not since <= day <= until:
                 continue
-            StoreDailyStat.objects.update_or_create(
-                store=StoreDailyStat.Store.APP_STORE,
-                date=day,
-                defaults={'deletions': figures['deletions']},
-            )
+            for country, figures in by_country.items():
+                StoreDailyStat.objects.update_or_create(
+                    store=StoreDailyStat.Store.APP_STORE,
+                    date=day,
+                    country=country,
+                    defaults={'deletions': figures['deletions']},
+                )
             saved += 1
         return {'status': 'ok', 'instances_read': instances_read, 'days_saved': saved}
 
@@ -232,7 +254,7 @@ class StoreStatsSyncService:
 
     def _sync_google_play_installs(self, since: date, until: date) -> Dict[str, int]:
         client = self.google_play_client
-        saved = months_missing = 0
+        saved = months_missing = countries_missing = 0
         for month in _months(since, until):
             rows = client.installs_rows(month)
             if rows is None:
@@ -241,6 +263,9 @@ class StoreStatsSyncService:
             if rows and not {GOOGLE_PLAY_DOWNLOADS_COLUMN, GOOGLE_PLAY_DELETIONS_COLUMN} <= set(rows[0]):
                 # Google changed the file layout: saving zeros here would silently wipe good numbers.
                 raise GooglePlayError(f'installs_report_columns_changed: {sorted(rows[0])}')
+            country_figures = self._google_play_country_figures(month)
+            if country_figures is None:
+                countries_missing += 1
             for row in rows:
                 if row.get('Package name') != client.package_name:
                     continue
@@ -250,13 +275,43 @@ class StoreStatsSyncService:
                     continue
                 if not since <= day <= until:
                     continue
-                StoreDailyStat.objects.update_or_create(
-                    store=StoreDailyStat.Store.GOOGLE_PLAY,
-                    date=day,
-                    defaults={
-                        'downloads': _to_int(row.get(GOOGLE_PLAY_DOWNLOADS_COLUMN)),
-                        'deletions': _to_int(row.get(GOOGLE_PLAY_DELETIONS_COLUMN)),
-                    },
-                )
+                figures = {ALL_COUNTRIES: (_to_int(row.get(GOOGLE_PLAY_DOWNLOADS_COLUMN)), _to_int(row.get(GOOGLE_PLAY_DELETIONS_COLUMN)))}
+                if country_figures is not None:
+                    for country in COUNTRY_OF_STORE_CODE.values():
+                        figures[country] = country_figures.get((day, country), (0, 0))
+                for country, (downloads, deletions) in figures.items():
+                    StoreDailyStat.objects.update_or_create(
+                        store=StoreDailyStat.Store.GOOGLE_PLAY,
+                        date=day,
+                        country=country,
+                        defaults={'downloads': downloads, 'deletions': deletions},
+                    )
                 saved += 1
-        return {'days_saved': saved, 'months_without_file': months_missing}
+        return {'days_saved': saved, 'months_without_file': months_missing, 'months_without_country_file': countries_missing}
+
+    def _google_play_country_figures(self, month: date) -> Optional[Dict[Tuple[date, str], Tuple[int, int]]]:
+        """{(day, country): (installs, uninstalls)} of Kazakhstan and Uzbekistan from the month's per-country file.
+
+        None when Google has no such file for the month: the all-countries figures are still saved then.
+        """
+        client = self.google_play_client
+        rows = client.installs_rows(month, dimension='country')
+        if rows is None:
+            return None
+        if rows and not {'Country', GOOGLE_PLAY_DOWNLOADS_COLUMN, GOOGLE_PLAY_DELETIONS_COLUMN} <= set(rows[0]):
+            raise GooglePlayError(f'installs_country_report_columns_changed: {sorted(rows[0])}')
+        figures: Dict[Tuple[date, str], Tuple[int, int]] = {}
+        for row in rows:
+            country = COUNTRY_OF_STORE_CODE.get((row.get('Country') or '').strip().upper())
+            if country is None or row.get('Package name') != client.package_name:
+                continue
+            try:
+                day = date.fromisoformat(row.get('Date', ''))
+            except ValueError:
+                continue
+            downloads, deletions = figures.get((day, country), (0, 0))
+            figures[(day, country)] = (
+                downloads + _to_int(row.get(GOOGLE_PLAY_DOWNLOADS_COLUMN)),
+                deletions + _to_int(row.get(GOOGLE_PLAY_DELETIONS_COLUMN)),
+            )
+        return figures

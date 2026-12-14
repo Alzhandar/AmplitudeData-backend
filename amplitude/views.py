@@ -22,7 +22,7 @@ from .serializers import (
     MobileRegistrationsStatsResponseSerializer,
 )
 from .services.app_events_service import DEFAULT_LIMIT, MAX_LIMIT, AppEventsService
-from .services.app_metrics_service import GROUP_BY_CHOICES, VISIT_COHORT_SEGMENTS, AppMetricsService
+from .services.app_metrics_service import GROUP_BY_CHOICES, STORE_COUNTRIES, VISIT_COHORT_SEGMENTS, AppMetricsService
 from .services.employee_access_service import EmployeeAccessService
 from .services.location_presence_service import LocationPresenceAnalyticsService
 from .services.mobile_registrations_stats_service import MobileRegistrationsStatsService, MobileRegistrationsUpstreamError
@@ -393,8 +393,13 @@ class AppMetricsViewSet(viewsets.ViewSet):
     @action(detail=False, methods=['get'], url_path='store-stats')
     def store_stats(self, request):
         group_by, refresh, start_date, end_date = self._parse_params(request)
+        country = (request.query_params.get('country') or 'all').strip().lower()
+        if country not in STORE_COUNTRIES:
+            raise ValidationError({'country': f'Allowed values: {", ".join(STORE_COUNTRIES)}'})
         return Response(
-            AppMetricsService().store_stats(group_by, refresh=refresh, start_date=start_date, end_date=end_date)
+            AppMetricsService().store_stats(
+                group_by, refresh=refresh, start_date=start_date, end_date=end_date, country=country,
+            )
         )
 
     @action(detail=False, methods=['get'], url_path='visit-cohorts')
