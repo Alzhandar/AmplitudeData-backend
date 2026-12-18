@@ -78,14 +78,12 @@ class _RegistrationCell:
 def _total_downloads(stat: StoreDailyStat) -> Optional[int]:
     """First-time plus repeat downloads of one day, the way the store's own console adds them up.
 
-    App Store: only for days the analytics report covers (its redownloads are known). Google Play has no repeat
-    figure, so its total is the installs.
+    Only for days whose repeat figure is known: App Store, the days the analytics report covers; Google Play, the days
+    saved with the install events (its repeat installs are the install events minus the new devices).
     """
-    if stat.downloads is None:
+    if stat.downloads is None or stat.redownloads is None:
         return None
-    if stat.store == StoreDailyStat.Store.GOOGLE_PLAY:
-        return stat.downloads
-    return None if stat.redownloads is None else stat.downloads + stat.redownloads
+    return stat.downloads + stat.redownloads
 
 
 class _StoreCell:
@@ -375,9 +373,7 @@ class AppMetricsService:
         coverage = {}
         for store in STORES:
             # A day has a total when the store reports the parts of it (see _total_downloads).
-            has_total = Q(downloads__isnull=False)
-            if store == StoreDailyStat.Store.APP_STORE:
-                has_total &= Q(redownloads__isnull=False)
+            has_total = Q(downloads__isnull=False, redownloads__isnull=False)
             found = stats.filter(store=store).aggregate(
                 downloads_from=Min('date', filter=Q(downloads__isnull=False)),
                 downloads_through=Max('date', filter=Q(downloads__isnull=False)),

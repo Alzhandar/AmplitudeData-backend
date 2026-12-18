@@ -20,6 +20,8 @@ REDOWNLOAD = 'Redownload'
 # Columns of the Google Play «installs / overview» report that the site shows.
 GOOGLE_PLAY_DOWNLOADS_COLUMN = 'Daily Device Installs'
 GOOGLE_PLAY_DELETIONS_COLUMN = 'Daily User Uninstalls'
+# Every install event of the day, reinstalls included. Not required: a file without it still saves the other figures.
+GOOGLE_PLAY_INSTALL_EVENTS_COLUMN = 'Install events'
 # The store's country code (Apple «Territory», Google «Country») → the country row the figures also go to. Every day
 # also has an all-countries row that holds the store's own total, other countries included.
 COUNTRY_OF_STORE_CODE = {'KZ': StoreDailyStat.Country.KZ.value, 'UZ': StoreDailyStat.Country.UZ.value}
@@ -31,6 +33,11 @@ def _to_int(value: Any) -> int:
         return int(float(str(value).strip() or 0))
     except ValueError:
         return 0
+
+
+def _repeat_installs(install_events: Optional[int], new_devices: int) -> Optional[int]:
+    """Google's repeat installs: all install events of the day minus the devices that installed it for the first time."""
+    return None if install_events is None else max(install_events - new_devices, 0)
 
 
 def _days(since: date, until: date) -> Iterable[date]:
@@ -57,8 +64,10 @@ class StoreStatsSyncService:
     cannot tell redownloads from restores. Deletions are counted only for users who share usage data with Apple, so
     they are a subset of all deletions.
 
-    Google Play: both figures come from the monthly «installs» statistics file — devices that installed the app on
-    the day, and users who uninstalled it. Google has no separate figure for redownloads.
+    Google Play: the figures come from the monthly «installs» statistics file — devices that installed the app on
+    the day, users who uninstalled it, and every install event of the day. Repeat installs (what is saved as
+    redownloads) are the install events minus the new devices, so the total is the install events. Google counts
+    devices where Apple counts Apple IDs, so the repeat figures of the two stores are alike but not identical.
 
     Countries: each day is saved once for all countries (the store's own total) and once each for Kazakhstan and
     Uzbekistan — Apple's «Territory» and Google's per-country file are the country of the store, not of the guest.
@@ -263,9 +272,12 @@ class StoreStatsSyncService:
             if rows and not {GOOGLE_PLAY_DOWNLOADS_COLUMN, GOOGLE_PLAY_DELETIONS_COLUMN} <= set(rows[0]):
                 # Google changed the file layout: saving zeros here would silently wipe good numbers.
                 raise GooglePlayError(f'installs_report_columns_changed: {sorted(rows[0])}')
-            country_figures = self._google_play_country_figures(month)
-            if country_figures is None:
+            country_file = self._google_play_country_figures(month)
+            if country_file is None:
                 countries_missing += 1
+            # A day or a country the per-country file has no row for is a zero, but only a file with install events
+            # can say the repeat installs are zero too.
+            country_figures, country_has_events = country_file if country_file is not None else (None, False)
             for row in rows:
                 if row.get('Package name') != client.package_name:
                     continue
@@ -275,24 +287,33 @@ class StoreStatsSyncService:
                     continue
                 if not since <= day <= until:
                     continue
-                figures = {ALL_COUNTRIES: (_to_int(row.get(GOOGLE_PLAY_DOWNLOADS_COLUMN)), _to_int(row.get(GOOGLE_PLAY_DELETIONS_COLUMN)))}
+                downloads = _to_int(row.get(GOOGLE_PLAY_DOWNLOADS_COLUMN))
+                events = _to_int(row.get(GOOGLE_PLAY_INSTALL_EVENTS_COLUMN)) if GOOGLE_PLAY_INSTALL_EVENTS_COLUMN in row else None
+                figures = {ALL_COUNTRIES: (downloads, _to_int(row.get(GOOGLE_PLAY_DELETIONS_COLUMN)), events)}
                 if country_figures is not None:
                     for country in COUNTRY_OF_STORE_CODE.values():
-                        figures[country] = country_figures.get((day, country), (0, 0))
-                for country, (downloads, deletions) in figures.items():
+                        figures[country] = country_figures.get((day, country), (0, 0, 0 if country_has_events else None))
+                for country, (country_downloads, deletions, country_events) in figures.items():
+                    defaults = {'downloads': country_downloads, 'deletions': deletions}
+                    redownloads = _repeat_installs(country_events, country_downloads)
+                    if redownloads is not None:
+                        defaults['redownloads'] = redownloads
                     StoreDailyStat.objects.update_or_create(
                         store=StoreDailyStat.Store.GOOGLE_PLAY,
                         date=day,
                         country=country,
-                        defaults={'downloads': downloads, 'deletions': deletions},
+                        defaults=defaults,
                     )
                 saved += 1
         return {'days_saved': saved, 'months_without_file': months_missing, 'months_without_country_file': countries_missing}
 
-    def _google_play_country_figures(self, month: date) -> Optional[Dict[Tuple[date, str], Tuple[int, int]]]:
-        """{(day, country): (installs, uninstalls)} of Kazakhstan and Uzbekistan from the month's per-country file.
+    def _google_play_country_figures(
+        self, month: date
+    ) -> Optional[Tuple[Dict[Tuple[date, str], Tuple[int, int, Optional[int]]], bool]]:
+        """({(day, country): (installs, uninstalls, install events)}, file has install events) of Kazakhstan and Uzbekistan.
 
-        None when Google has no such file for the month: the all-countries figures are still saved then.
+        None when Google has no such file for the month: the all-countries figures are still saved then. The install
+        events are None for a file that has no such column.
         """
         client = self.google_play_client
         rows = client.installs_rows(month, dimension='country')
@@ -300,7 +321,8 @@ class StoreStatsSyncService:
             return None
         if rows and not {'Country', GOOGLE_PLAY_DOWNLOADS_COLUMN, GOOGLE_PLAY_DELETIONS_COLUMN} <= set(rows[0]):
             raise GooglePlayError(f'installs_country_report_columns_changed: {sorted(rows[0])}')
-        figures: Dict[Tuple[date, str], Tuple[int, int]] = {}
+        has_events = bool(rows) and GOOGLE_PLAY_INSTALL_EVENTS_COLUMN in rows[0]
+        figures: Dict[Tuple[date, str], Tuple[int, int, Optional[int]]] = {}
         for row in rows:
             country = COUNTRY_OF_STORE_CODE.get((row.get('Country') or '').strip().upper())
             if country is None or row.get('Package name') != client.package_name:
@@ -309,9 +331,10 @@ class StoreStatsSyncService:
                 day = date.fromisoformat(row.get('Date', ''))
             except ValueError:
                 continue
-            downloads, deletions = figures.get((day, country), (0, 0))
+            downloads, deletions, events = figures.get((day, country), (0, 0, 0 if has_events else None))
             figures[(day, country)] = (
                 downloads + _to_int(row.get(GOOGLE_PLAY_DOWNLOADS_COLUMN)),
                 deletions + _to_int(row.get(GOOGLE_PLAY_DELETIONS_COLUMN)),
+                events + _to_int(row.get(GOOGLE_PLAY_INSTALL_EVENTS_COLUMN)) if has_events else None,
             )
-        return figures
+        return figures, has_events
